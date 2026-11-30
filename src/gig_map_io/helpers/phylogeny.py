@@ -4,6 +4,7 @@ from typing import Dict, Iterable, List
 
 from Bio.Phylo.BaseTree import Tree, Clade
 import numpy as np
+import pandas as pd
 from scipy import stats
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -27,6 +28,12 @@ UNJOINED_LEAF_WEIGHT = 0.15
 #: A leaf's point, and the larger triangle of a leaf standing for a collapsed clade
 LEAF_MARKER_PX = 7
 COLLAPSED_MARKER_PX = 11
+#: plot_bin_presence: the height each leaf takes, the canvas's width, and the
+#: shares of it taken by the tree, the genomes' names and the bins' circles
+PRESENCE_PX_PER_LEAF = 18
+PRESENCE_WIDTH_PX = 600
+PRESENCE_COLUMN_WIDTHS = [0.8, 1.6, 0.5]
+BIN_MARKER_PX = 9
 
 
 class Phylogeny:
@@ -396,6 +403,52 @@ class Phylogeny:
         phylogeny.collapsed = collapsed
         return phylogeny
 
+    def collapse_uniform(self, keys: Dict[str, object], keep: Iterable[str] = ()) -> None:
+        """
+        Make every largest clade whose leaves share one value in ``keys`` --
+        the set of bins each genome carries, say -- a single leaf, at its
+        leaves' mean depth, so that a tree of hundreds of near-identical
+        genomes shows each change of value once. A leaf already standing for
+        a collapsed clade, or one with no value, is not collapsed further, nor
+        is a clade holding any of ``keep``. ``collapsed`` maps each new leaf
+        to the genomes it holds.
+        """
+        keep = set(keep)
+
+        def value(node: Clade):
+            members = [leaf.name for leaf in node.get_terminals()]
+            if len(members) < 2 or keep.intersection(members) or set(self.collapsed).intersection(members):
+                return None
+            values = {keys.get(member) for member in members}
+            return values.pop() if len(values) == 1 and None not in values else None
+
+        stack = [self.tree.clade]
+        while stack:
+            node = stack.pop()
+            for i, child in enumerate(node.clades):
+                if value(child) is not None:
+                    members = sorted(leaf.name for leaf in child.get_terminals())
+                    depths = child.depths()
+                    name = f"{len(members)} genomes ({len(self.collapsed) + 1})"
+                    node.clades[i] = Clade(
+                        branch_length=float(np.mean([depths[leaf] for leaf in child.get_terminals()])),
+                        name=name,
+                    )
+                    self.collapsed[name] = members
+                elif not child.is_terminal():
+                    stack.append(child)
+        self.find_coords()
+        self.children = {}
+        self._get_children(self.tree.clade)
+
+    def prune(self, leaves: Iterable[str]) -> None:
+        """Remove ``leaves`` from the tree, and the internal nodes left with one child."""
+        for leaf in sorted(set(leaves)):
+            self.tree.prune(leaf)
+        self.find_coords()
+        self.children = {}
+        self._get_children(self.tree.clade)
+
     def compare_several(
         self,
         comps: List['Phylogeny'],
@@ -484,6 +537,80 @@ class Phylogeny:
             height=height,
             margin=dict(l=40, r=30, b=70, t=64),
             legend=dict(TOP_LEGEND, yref="container", y=1.0, yanchor="top"),
+        )
+        save_image(fig, file_prefix)
+        return fig
+
+    def plot_bin_presence(
+        self,
+        presence: pd.DataFrame,
+        bin_colors: Dict[str, str],
+        leaf_groups: Dict[str, str],
+        group_colors: Dict[str, str],
+        labels: Dict[str, str] | None = None,
+        boxed: Iterable[str] = (),
+        file_prefix: str | None = None,
+    ) -> go.Figure:
+        """
+        This tree beside one column per bin of ``bin_colors``, in its order,
+        with a circle in the bin's color at each leaf that carries it in
+        ``presence`` (genomes by bins, nonzero where carried); a collapsed
+        clade carries a bin when any of its genomes does. Leaves take the
+        color of their group in ``leaf_groups``, as in ``compare_several``,
+        and are named by ``labels`` between the tree and the bins, the names
+        of the leaves in ``boxed`` boxed; a collapsed clade is labeled with
+        how many genomes it holds.
+        """
+        self.find_coords()
+        leaves = self.leaves_list
+        carried = presence.reindex(columns=list(bin_colors)).fillna(0).astype(bool)
+        boxed = set(boxed)
+
+        fig = make_subplots(
+            rows=1, cols=3, shared_yaxes=True, column_widths=PRESENCE_COLUMN_WIDTHS, horizontal_spacing=0.01,
+        )
+        self.plot_lines(fig)
+        self.plot_leaf_groups(fig, leaf_groups, group_colors, showlegend=True)
+        for leaf in leaves:
+            if leaf in self.collapsed:
+                continue
+            fig.add_annotation(
+                x=0, y=self.coords[leaf]["y"], xref="x2", yref="y2", xanchor="left", showarrow=False,
+                text=(labels or {}).get(leaf, leaf),
+                bordercolor="#111111" if leaf in boxed else None, borderwidth=1 if leaf in boxed else 0, borderpad=1,
+            )
+        for column, (bin_id, color) in enumerate(bin_colors.items()):
+            carriers = [
+                leaf for leaf in leaves
+                if carried[bin_id].reindex(self.collapsed.get(leaf, [leaf])).fillna(False).any()
+            ]
+            fig.add_trace(
+                go.Scatter(
+                    x=[column] * len(carriers),
+                    y=[self.coords[leaf]["y"] for leaf in carriers],
+                    mode="markers",
+                    marker=dict(color=color, size=BIN_MARKER_PX, line_width=0),
+                    name=bin_id,
+                    showlegend=False,
+                    hovertext=carriers,
+                ),
+                row=1, col=3,
+            )
+
+        fig.update_yaxes(visible=False, range=[self.span - 0.5, -0.5])
+        fig.update_xaxes(title_text="SNP rate", exponentformat="power", nticks=3, row=1, col=1)
+        fig.update_xaxes(visible=False, range=[0, 1], row=1, col=2)
+        fig.update_xaxes(
+            tickmode="array", tickvals=list(range(len(bin_colors))), ticktext=list(bin_colors), tickangle=-90,
+            side="top", range=[-0.6, len(bin_colors) - 0.4], showgrid=False, ticks="", showline=False,
+            row=1, col=3,
+        )
+        fig.update_layout(
+            template=SIMPLE_TEMPLATE,
+            width=PRESENCE_WIDTH_PX,
+            height=int(PRESENCE_PX_PER_LEAF * self.span + 160),
+            margin=dict(l=20, r=10, t=90, b=50),
+            legend=dict(TOP_LEGEND, x=0.0, xanchor="left", yref="container", y=1.0, yanchor="top"),
         )
         save_image(fig, file_prefix)
         return fig

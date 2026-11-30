@@ -15,6 +15,7 @@ black outline.
 
 from __future__ import annotations
 
+import textwrap
 from typing import Dict, Sequence
 
 import matplotlib.pyplot as plt
@@ -57,6 +58,12 @@ FOOTNOTE_PAD_IN = 0.03
 #: above it the labels begin, and the room below it
 LABEL_ARROW_IN = 0.16
 LABEL_OFFSET_IN = 0.3
+#: In a compact map: how far above the bin's line its genes' numbers begin;
+#: the space between the key to them and what lies above and below it; and
+#: the room the kb axis takes with its unit on the last tick
+NUMBER_OFFSET_IN = 0.12
+KEY_GAP_IN = 0.06
+COMPACT_AXIS_IN = 0.22
 LABEL_BASE_IN = 0.1
 #: Gap between the row labels and the rows, in inches
 ROW_LABEL_PAD_IN = 0.08
@@ -93,6 +100,7 @@ def draw_gene_labels(
     text_offset: float,
     font_size: float,
     arrow_height: float = 0.0,
+    rotation: float = 90,
 ) -> int:
     """
     Gene arrows along a line at ``y`` with each gene's label standing over it:
@@ -105,8 +113,9 @@ def draw_gene_labels(
     ``genes`` has ``start``, ``stop`` and ``label`` columns in the axes' x
     units. ``text_offset`` is how far above the line the labels begin, in
     y units; ``arrow_height`` draws the arrows as filled blocks of that
-    height (in y units) rather than as line arrows. Returns how many genes
-    were left unlabeled.
+    height (in y units) rather than as line arrows. ``rotation`` 0 sets
+    short labels, such as numbers, upright. Returns how many genes were left
+    unlabeled.
     """
     genes = genes.sort_values(["start", "label"]).reset_index(drop=True)
     width_pt = ax.get_position().width * ax.figure.get_figwidth() * 72
@@ -129,9 +138,35 @@ def draw_gene_labels(
             "", xytext=(label_x, y + text_offset), xy=(np.mean([gene["start"], gene["stop"]]), y + text_offset / 5),
             arrowprops=dict(arrowstyle="-", linewidth=0.6, color="#666666"),
         )
-        ax.text(label_x, y + text_offset, gene["label"], rotation=90, fontsize=font,
+        ax.text(label_x, y + text_offset, gene["label"], rotation=rotation, fontsize=font,
                 horizontalalignment="center", verticalalignment="bottom")
     return len(genes) - len(labeled)
+
+
+def gene_key(labels: Sequence[str], width_pt: float, font_size: float, fig: plt.Figure) -> str:
+    """
+    The names of genes numbered 1, 2, ... in the order of ``labels``, as
+    lines of running text no wider than ``width_pt``: "1: name; 2, 5: name;
+    ..." with a name shared by several genes given once.
+    """
+    numbers = {}
+    for i, label in enumerate(labels, start=1):
+        numbers.setdefault(label, []).append(str(i))
+    # A number is joined to its name by a non-breaking space, so a line never
+    # ends between them
+    entries = [f"{','.join(n)}:\u00a0{label}" for label, n in numbers.items()]
+    text = "; ".join(entries)
+    probe = fig.text(0, 0, text, fontsize=font_size)
+    renderer = fig.canvas.get_renderer()
+    characters = len(text)
+    while True:
+        wrapped = "\n".join(textwrap.wrap(text, characters))
+        probe.set_text(wrapped)
+        if probe.get_window_extent(renderer).width * 72 / fig.dpi <= width_pt:
+            break
+        characters = int(characters * 0.95)
+    probe.remove()
+    return wrapped
 
 
 def unlabeled_note(n_unlabeled: int) -> str:
@@ -183,6 +218,10 @@ def plot_gene_context(
     font_size: float,
     note: str | None = None,
     color_key: Dict[str, str] | None = None,
+    compact: bool = False,
+    label: str | None = None,
+    footnote: bool = True,
+    row_height: float | None = None,
 ) -> plt.Figure:
     """
     Draw the context map.
@@ -210,13 +249,35 @@ def plot_gene_context(
     color_key:
         What the rows' colors mean, label to color, drawn at the bottom left.
         A row's ``color``, where it has one, is a square between its label
-        and the row, such as the species color a tree beside it uses.
+        and the row, such as the species color a tree beside it uses. A
+        row with ``boxed`` true has its label boxed.
+    compact:
+        Draw the map to share a page with others: the bin's genes numbered
+        and named in a key beneath the map, a few lines in place of a fan of
+        labels as tall as the longest name; the rows packed as closely as
+        their labels allow, unless ``row_height`` says otherwise; and the
+        scale's unit on its last tick rather than a line of its own.
+    label:
+        A name for the bin, such as its organism and number, beside its genes
+        where the rows carry their genomes' names.
+    footnote:
+        Print the notes and the key to the colors and lines beneath the map;
+        a figure whose caption says them can leave them out.
+    row_height:
+        Each row's height in inches, exactly, in place of one that shrinks
+        from ``ROW_HEIGHT_IN`` as rows are added, with some room around them.
     """
     lo, hi = window
     n_rows = len(rows)
     # A map of many genomes packs its rows closer, so that it stays a page tall
-    row_height = min(ROW_HEIGHT_IN, max(MIN_ROW_HEIGHT_IN, MAX_ROWS_IN / n_rows))
-    rows_height = row_height * n_rows + 0.55
+    if compact and row_height is None:
+        row_height = MIN_ROW_HEIGHT_IN
+    if row_height is not None:
+        # Each row exactly that tall: the y range below spans n_rows + 0.4 rows
+        rows_height = row_height * (n_rows + 0.4)
+    else:
+        row_height = min(ROW_HEIGHT_IN, max(MIN_ROW_HEIGHT_IN, MAX_ROWS_IN / n_rows))
+        rows_height = row_height * n_rows + 0.55
     # The height is a placeholder until the labels are drawn and measured
     fig = plt.figure(figsize=(width, 1.0))
     gs = fig.add_gridspec(2, 1, hspace=0, right=0.98)
@@ -248,6 +309,9 @@ def plot_gene_context(
     main.set_yticklabels([row["genome"] for row in reversed(rows)], fontsize=font_size - 1)
     main.set_ylim(-0.7, n_rows - 0.3)
     main.tick_params(axis="y", length=0)
+    for tick_label, row in zip(main.get_yticklabels(), reversed(rows)):
+        if row.get("boxed"):
+            tick_label.set_bbox(dict(boxstyle="square,pad=0.15", facecolor="none", edgecolor=BIN_OUTLINE, linewidth=0.8))
     swatches = [(n_rows - 1 - i, row["color"]) for i, row in enumerate(rows) if row.get("color")]
     if swatches:
         main.tick_params(axis="y", pad=SWATCH_PAD_PT)
@@ -267,8 +331,12 @@ def plot_gene_context(
     ticks = np.arange(lo, hi + 1, _tick_step(hi - lo))
     main.set_xlim(lo, hi)
     main.set_xticks(ticks)
-    main.set_xticklabels([f"{(t - lo) / 1000:g}" for t in ticks], fontsize=font_size - 1)
-    main.set_xlabel("kb", fontsize=font_size)
+    tick_labels = [f"{(t - lo) / 1000:g}" for t in ticks]
+    if compact:
+        tick_labels[-1] += " kb"
+    else:
+        main.set_xlabel("kb", fontsize=font_size)
+    main.set_xticklabels(tick_labels, fontsize=font_size - 1)
 
     # The left margin holds the longest row label, which sets the width the
     # bin's labels have to fit in
@@ -280,14 +348,23 @@ def plot_gene_context(
 
     # The bin alone, labeled, above the rows, its y units inches; the panel
     # is as tall as the longest label drawn
+    offset = NUMBER_OFFSET_IN if compact else LABEL_OFFSET_IN
+    in_order = bin_genes.sort_values(["start", "label"]).reset_index(drop=True)
     n_unlabeled = draw_gene_labels(
-        top, bin_genes, lo, hi, y=0.0,
-        text_offset=LABEL_OFFSET_IN, font_size=font_size, arrow_height=LABEL_ARROW_IN,
+        top, in_order.assign(label=[str(i) for i in range(1, len(in_order) + 1)]) if compact else in_order,
+        lo, hi, y=0.0, text_offset=offset, font_size=font_size, arrow_height=LABEL_ARROW_IN,
+        rotation=0 if compact else 90,
     )
     label_in = max(text.get_window_extent(renderer).height for text in top.texts) / fig.dpi
-    top.set_ylim(-LABEL_BASE_IN, LABEL_OFFSET_IN + label_in)
+    top.set_ylim(-LABEL_BASE_IN, offset + label_in)
     top.axis("off")
-    label_height = LABEL_BASE_IN + LABEL_OFFSET_IN + label_in
+    label_height = LABEL_BASE_IN + offset + label_in
+    if label is not None:
+        # In the row labels' column, level with the bin's genes
+        top.annotate(
+            label, xy=(lo, 0.0), xytext=(-ROW_LABEL_PAD_IN * 72, 0), textcoords="offset points",
+            ha="right", va="center", fontsize=font_size,
+        )
 
     key = KEY
     if any(row.get("without_bin") for row in rows):
@@ -297,9 +374,16 @@ def plot_gene_context(
     notes = [note] if note else []
     if n_unlabeled:
         notes.append(unlabeled_note(n_unlabeled))
-    footnote = fig.text(
-        0.98, 0, "\n".join(notes + [key]), ha="right", va="bottom", fontsize=font_size - 1, color="#555555",
+    footnote_text = fig.text(
+        0.98, 0, "\n".join(notes + [key]) if footnote else "", ha="right", va="bottom",
+        fontsize=font_size - 1, color="#555555",
     )
+    names = None
+    if compact:
+        names = fig.text(
+            0.01, 0, gene_key(in_order["label"], 0.97 * width * 72, font_size - 1, fig),
+            ha="left", va="bottom", fontsize=font_size - 1,
+        )
     legend = None
     if color_key:
         legend = fig.legend(
@@ -310,10 +394,14 @@ def plot_gene_context(
             labels=list(color_key), loc="lower left", bbox_to_anchor=(0.01, 0), ncol=len(color_key),
             frameon=False, fontsize=font_size - 1, handletextpad=0.3, columnspacing=1.2, borderaxespad=0,
         )
-    bottom_in = AXIS_IN + FOOTNOTE_PAD_IN + footnote.get_window_extent(renderer).height / fig.dpi
+    footnote_in = footnote_text.get_window_extent(renderer).height / fig.dpi if footnote else 0.0
+    names_in = names.get_window_extent(renderer).height / fig.dpi + KEY_GAP_IN if names is not None else 0.0
+    bottom_in = (COMPACT_AXIS_IN if compact else AXIS_IN) + FOOTNOTE_PAD_IN + footnote_in + names_in
     fig_height = TOP_PAD_IN + label_height + rows_height + bottom_in
     fig.set_figheight(fig_height)
-    footnote.set_y(FOOTNOTE_PAD_IN / fig_height)
+    footnote_text.set_y(FOOTNOTE_PAD_IN / fig_height)
+    if names is not None:
+        names.set_y((FOOTNOTE_PAD_IN + footnote_in + KEY_GAP_IN / 2) / fig_height)
     if legend is not None:
         legend.set_bbox_to_anchor((0.01, FOOTNOTE_PAD_IN / fig_height), transform=fig.transFigure)
     gs.set_height_ratios([label_height, rows_height])

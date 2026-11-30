@@ -126,3 +126,15 @@ def linkage_order(
     if optimal:
         tree = optimal_leaf_ordering(tree, distances)
     return leaves_list(tree)
+
+
+def presence_linkage(presence: pd.DataFrame) -> np.ndarray | None:
+    """
+    A hierarchical clustering of the columns of ``presence`` (booleans) by
+    which rows they are true in: Jaccard distance, average linkage, leaves
+    in optimal order. None for fewer than two columns.
+    """
+    if presence.shape[1] < 2:
+        return None
+    distances = pdist(presence.T.to_numpy(dtype=bool), metric="jaccard")
+    return optimal_leaf_ordering(linkage(distances, method="average"), distances)

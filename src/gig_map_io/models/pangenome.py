@@ -3,11 +3,14 @@ Pangenome base class for gig-map-io.
 """
 
 from functools import cached_property
+import gzip
 import hashlib
+import re
 import logging
 from pathlib import Path
-from typing import Any, Dict, List
-from Bio import Phylo
+from typing import Any, Dict, Iterable, List
+from Bio import Phylo, SeqIO
+from Bio.SeqRecord import SeqRecord
 import pandas as pd
 import numpy as np
 from plotly import graph_objects as go
@@ -15,12 +18,17 @@ import plotly.express as px
 import matplotlib.pyplot as plt
 from Bio.Phylo.TreeConstruction import DistanceMatrix, DistanceTreeConstructor
 from plotly.subplots import make_subplots
+from scipy.cluster.hierarchy import leaves_list
 
-from ..helpers.clustering import linkage_order
+from ..helpers.clustering import linkage_order, presence_linkage
+from ..helpers.significance import ALL_COHORTS
 from ..helpers.save_image import save_image
-from ..helpers.style import NEUTRAL, PRIMARY, SIMPLE_TEMPLATE, TEMPLATE
+from ..helpers.style import LARGE_QUALITATIVE, NEUTRAL, PRIMARY, SIMPLE_TEMPLATE, TEMPLATE
 from ..helpers.coords import Coords
 from ..helpers.gene_context import draw_gene_labels, order_rows, plot_gene_context, unlabeled_note
+from ..helpers.tree_map import (
+    JOINT_CALL_COLORS, PRESENCE_COLUMN_IN, joint_call_key, joint_calls, plot_tree_map, plot_tree_presence,
+)
 from ..helpers.genomes import genbank_duplicates
 from .dataset import Dataset
 from ..helpers.phylogeny import Phylogeny
@@ -38,13 +46,12 @@ LOG_ODDS_STEP = 2
 #: How gene co-occurrence can be scored against distance: the column of
 #: calc_membership_vs_distance, its axis title, and how it is binned
 #: The bin key above a gene-content heatmap: each bin in turn takes the next
-#: of BIN_KEY_COLORS, and one narrower than BIN_KEY_MIN_PX where it is drawn
-#: cannot be told from its neighbors, so it is gray, and a run of small bins
-#: reads as one gray band. The key's colors only part neighboring bins, so
-#: they alternate dark and light, in no hue an organism takes (Okabe-Ito
-#: yellow beside near-black), and so are not read as naming one. Its height,
-#: and its gap above the genomes, as fractions of the genome rows.
-BIN_KEY_COLORS = ["#222222", "#F0E442"]
+#: of BIN_KEY_COLORS, a full cycle of hues so that neighboring bins and those
+#: a few apart are told apart, and one narrower than BIN_KEY_MIN_PX where it
+#: is drawn cannot be told from its neighbors, so it is gray, and a run of
+#: small bins reads as one gray band. Its height, and its gap above the
+#: genomes, as fractions of the genome rows.
+BIN_KEY_COLORS = list(LARGE_QUALITATIVE)
 BIN_KEY_MIN_PX = 3
 BIN_KEY_HEIGHT = 0.06
 BIN_KEY_GAP = 0.02
@@ -222,6 +229,43 @@ def _mean_jaccard(genes: set, others: List[set]) -> float:
     return float(np.mean([len(genes & other) / len(genes | other) for other in others if genes | other]))
 
 
+#: A display name's closing accession, "(GCF_022846055.1)"
+ACCESSION_SUFFIX = re.compile(r" \(GC[AF]_\d+\.\d+\)$")
+
+
+def _thin_rows(leaves: List[str], patterns: Dict[str, tuple], max_rows: int) -> Dict[str, List[str]]:
+    """
+    Which of ``leaves`` (in tree order) to keep so that at most about
+    ``max_rows`` remain: each pattern keeps at least one, the rest of the
+    rows shared in proportion to how many leaves have each pattern, taken
+    evenly along the tree. Returns each kept leaf with the dropped leaves of
+    its pattern nearest it in tree order.
+    """
+    by_pattern: Dict[tuple, List[int]] = {}
+    for i, leaf in enumerate(leaves):
+        by_pattern.setdefault(patterns[leaf], []).append(i)
+    spare = max(max_rows - len(by_pattern), 0)
+    total = len(leaves)
+    kept: Dict[str, List[str]] = {}
+    for positions in by_pattern.values():
+        n_keep = min(len(positions), 1 + int(spare * len(positions) / total))
+        chosen = [positions[int(round(j))] for j in np.linspace(0, len(positions) - 1, n_keep)]
+        for i in chosen:
+            kept[leaves[i]] = []
+        for i in positions:
+            if i not in chosen:
+                nearest = min(chosen, key=lambda c: (abs(c - i), c))
+                kept[leaves[nearest]].append(leaves[i])
+    return kept
+
+
+def _without_accessions(labels: Dict[str, str]) -> Dict[str, str]:
+    """Each genome's name without its accession, but where two would then read the same."""
+    short = {key: ACCESSION_SUFFIX.sub("", label) for key, label in labels.items()}
+    repeated = {name for name, n in pd.Series(short).value_counts().items() if n > 1}
+    return {key: label if short[key] in repeated else short[key] for key, label in labels.items()}
+
+
 def _short_genome_name(genome: str) -> str:
     """An assembly file name reduced to its accession and strain, e.g. GCF_000210575.1 ASM21057v1."""
     name = genome.replace("_genomic.fna.gz", "").replace(".fna.gz", "").replace(".fasta", "")
@@ -354,6 +398,29 @@ class Pangenome(Dataset):
         Number of genes in each bin.
         """
         return self.gene_bins["bin"].value_counts()
+
+    def bin_proteins(self, bins: Iterable[str]) -> Dict[str, List[SeqRecord]]:
+        """
+        The protein sequence of each gene of each bin in ``bins``: the gene
+        catalog's centroid for the gene, described by its annotation, in
+        order of gene ID.
+        """
+        bins = sorted(set(bins))
+        members = self.gene_bins.loc[self.gene_bins["bin"].isin(bins)].sort_values("gene_id")
+        path = self.directory / "gene_catalog" / "centroids.faa.gz"
+        wanted = set(members["gene_id"])
+        with gzip.open(path, "rt") as handle:
+            sequences = {record.id: record.seq for record in SeqIO.parse(handle, "fasta") if record.id in wanted}
+        missing = sorted(wanted - set(sequences))
+        if missing:
+            raise ValueError(f"{len(missing)} genes of {bins} are not in {path}: {missing[:5]}")
+        return {
+            bin_id: [
+                SeqRecord(sequences[gene.gene_id], id=gene.gene_id, description=gene.combined_name)
+                for gene in members.loc[members["bin"] == bin_id].itertuples()
+            ]
+            for bin_id in bins
+        }
 
     def core_genome(self, prop_genes_detected: float = 0.9) -> str:
         """
@@ -922,7 +989,9 @@ class Pangenome(Dataset):
         genome_names: Dict[str, str] | None = None,
         genome_colors: Dict[str, str] | None = None,
         color_key: Dict[str, str] | None = None,
+        boxed_genomes: Iterable[str] = (),
         file_prefix: str | None = None,
+        **drawing: Any,
     ) -> plt.Figure:
         """
         The bin's genes with their neighborhood in the genomes that carry
@@ -962,7 +1031,392 @@ class Pangenome(Dataset):
         in ``helpers.ncbi.genome_names``); a genome it does not name is
         labeled by its accession. ``genome_colors``, keyed the same way, puts
         a square of the genome's color between its label and its row, and
-        ``color_key`` (label to color) says what the colors mean.
+        ``color_key`` (label to color) says what the colors mean. The labels
+        of the genomes in ``boxed_genomes``, keyed the same way, are boxed,
+        to pick a genome out across several panels. Where more genomes have
+        the neighborhood without the bin than are drawn, the footnote says how
+        many. The remaining keyword arguments (``compact``, ``label``,
+        ``footnote``, ``row_height``) go to ``plot_gene_context``.
+        """
+        rows = self._context_rows(
+            bin, n_genomes, flank, max_gap, min_bin_fraction, max_without_bin, min_flank_fraction,
+            remove_gene_id, remove_org_tag,
+        )
+        ordered, without, n_found = rows["rows"], rows["without"], rows["n_found"]
+        bin_genes, window, labels = rows["bin_genes"], rows["window"], rows["labels"]
+        n_elsewhere, n_bin_genes = rows["n_elsewhere"], rows["n_bin_genes"]
+        boxed_genomes = set(boxed_genomes)
+        for row in ordered:
+            row["genome_label"] = (genome_names or {}).get(row["genome"]) or _short_genome_name(row["genome"])
+            row["boxed"] = row["genome"] in boxed_genomes
+
+        fig = plot_gene_context(
+            bin_genes,
+            [dict(row, genome=row["genome_label"], color=(genome_colors or {}).get(row["genome"])) for row in ordered],
+            window,
+            width=width,
+            font_size=font_size,
+            note=" ".join(
+                ([f"{n_elsewhere} of the bin's {n_bin_genes} genes lie outside this window."] if n_elsewhere else [])
+                + ([f"{len(without)} of {n_found} genomes with its neighbors but not the bin are shown."]
+                   if n_found > len(without) else [])
+            ) or None,
+            color_key=color_key,
+            **drawing,
+        )
+        save_image(fig, file_prefix)
+        if file_prefix is not None:
+            pd.concat([
+                row["genes"].assign(
+                    genome=row["genome"], contig=row["contig"], carries_bin=not row.get("without_bin", False),
+                    rearranged=row.get("rearranged", False),
+                    name=lambda d: d["gene"].map(labels),
+                )
+                for row in ordered
+            ]).to_csv(file_prefix + ".csv", index=False)
+        return fig
+
+    def bin_tree_map(
+        self,
+        bins: List[str],
+        tree: Phylogeny,
+        genome_names: Dict[str, str] | None = None,
+        flank: int = 8000,
+        max_gap: int = BIN_WINDOW_MAX_GAP,
+        min_bin_fraction: float = 0.5,
+        min_flank_fraction: float = 0.5,
+        collapse: bool = True,
+        max_rows: int | None = 40,
+        key: bool = True,
+        width: float = 9.0,
+        font_size: float = 7.0,
+        file_prefix: str | None = None,
+    ) -> plt.Figure:
+        """
+        A few bins mapped in the genomes of one tree, its rows chosen as
+        :meth:`_tree_rows` describes, each drawn by the genome with a map in
+        the most blocks. Beside each row, a square counts the bins it carries
+        (at least half of a bin's genes), and a block per bin draws the row's
+        stretch of contig around the bin as :meth:`bin_context_map` does, for
+        every genome with the bin or with its neighbors on either side
+        (``min_flank_fraction`` of them), on one kb scale; ``key`` numbers the
+        bins' genes and names them beneath (see ``plot_tree_map``). With a ``file_prefix``, a CSV gives each row's
+        genomes and the bins they carry. For more bins than maps can show,
+        see :meth:`bin_tree_shares`.
+        """
+        presence = self.bin_presence_wide.reindex(columns=bins).fillna(0).astype(bool)
+        contexts = {
+            bin_id: self._context_rows(
+                bin_id, len(presence), flank, max_gap, min_bin_fraction, None, min_flank_fraction,
+                split_genomes=presence.index[presence[bin_id]],
+            )
+            for bin_id in bins
+        }
+        rows = {bin_id: {row["genome"]: row for row in context["rows"]} for bin_id, context in contexts.items()}
+        clade, _, drawn, counts, labels, table = self._tree_rows(
+            bins, tree, genome_names, collapse, max_rows,
+            prefer=lambda genome: sum(genome in r for r in rows.values()),
+        )
+        blocks = [
+            dict(
+                name=bin_id,
+                carriers={leaf for leaf, genome in drawn.items() if presence[bin_id].get(genome, False)},
+                window=contexts[bin_id]["window"],
+                bin_genes=contexts[bin_id]["bin_genes"],
+                rows={leaf: rows[bin_id][genome] for leaf, genome in drawn.items() if genome in rows[bin_id]},
+            )
+            for bin_id in bins
+        ]
+        fig = plot_tree_map(clade, blocks, counts, labels, width=width, font_size=font_size, key=key)
+        save_image(fig, file_prefix)
+        if file_prefix is not None:
+            pd.DataFrame(table).to_csv(file_prefix + ".csv", index=False)
+        return fig
+
+    def bin_tree_shares(
+        self,
+        bins: List[str],
+        tree: Phylogeny,
+        genome_names: Dict[str, str] | None = None,
+        collapse: bool = True,
+        max_rows: int | None = 40,
+    ) -> tuple:
+        """
+        The rows of a tree of genomes for many bins at once, as
+        :meth:`_tree_rows` chooses them, for
+        ``ContrastMetagenomesSet.bin_abundance_heatmap(carrier_tree=...)``:
+        the cut ``tree``; the share of each bin's genes in each row, the mean
+        over the genomes it stands for, one column per bin, indexed by leaf;
+        and each row's name.
+        """
+        clade, members, _, _, labels, _ = self._tree_rows(bins, tree, genome_names, collapse, max_rows)
+        shares = (
+            self.genome_content.loc[lambda df: df["bin"].isin(bins)]
+            .pivot_table(index="genome", columns="bin", values="prop_genes_detected", aggfunc="max")
+            .reindex(columns=bins)
+        )
+        by_row = pd.DataFrame(
+            {leaf: shares.reindex(genomes).fillna(0).mean() for leaf, genomes in members.items()}
+        ).T.reindex(index=clade.leaves_list, columns=bins)
+        return clade, by_row, labels
+
+    def _tree_rows(
+        self,
+        bins: List[str],
+        tree: Phylogeny,
+        genome_names: Dict[str, str] | None,
+        collapse: bool,
+        max_rows: int | None,
+        prefer=lambda genome: 0,
+    ) -> tuple:
+        """
+        The rows of a tree of genomes for ``bins``: ``tree`` (fresh, since it
+        is cut) cut to the clade of every genome carrying any of them (at
+        least half of a bin's genes), its clades carrying none collapsed,
+        then -- with ``collapse``, where that leaves more than ``max_rows`` --
+        every clade whose genomes carry the same set of bins collapsed too.
+        Where more than ``max_rows`` still remain, each set of bins carried
+        keeps at least one row, the rest shared in proportion to how many
+        rows carry each set and spread along the tree, and a genome pruned is
+        counted on the nearest row kept with the same set.
+
+        Returns the cut tree; the genomes each row stands for; the genome
+        drawn for each row (the one ranked
+        highest by ``prefer``, then first by name); how many of the bins each
+        row carries; each row's name, without its accession unless two rows
+        would then read the same, a row standing for genomes of more than one
+        species named for their commonest species rather than for the one
+        genome drawn, since a row collapsed or merged by the bins its genomes
+        carry may hold genomes from several clades; and a table of the rows.
+        """
+        presence = self.bin_presence_wide.reindex(columns=bins).fillna(0).astype(bool)
+        carriers = sorted(set(presence.index[presence.any(axis=1)]) & set(tree.leaves_list))
+        clade = tree.subtree(carriers, collapse_others=True)
+        if collapse and max_rows is not None and clade.n_leaves > max_rows:
+            clade.collapse_uniform({genome: tuple(carried) for genome, carried in presence.iterrows()})
+
+        def pattern(genomes):
+            return tuple(presence.reindex(genomes).fillna(False).any())
+
+        members_of = {leaf: list(clade.collapsed.get(leaf, [leaf])) for leaf in clade.leaves_list}
+        if max_rows is not None and len(members_of) > max_rows:
+            for leaf, merged in _thin_rows(clade.leaves_list, {l: pattern(m) for l, m in members_of.items()}, max_rows).items():
+                for other in merged:
+                    members_of[leaf] += members_of.pop(other)
+            clade.prune(set(clade.leaves_list) - set(members_of))
+        names = genome_names or {}
+        drawn, counts, labels, table = {}, {}, {}, []
+        for leaf in clade.leaves_list:
+            members = members_of[leaf]
+            shown = min(members, key=lambda genome: (-prefer(genome), genome))
+            drawn[leaf] = shown
+            counts[leaf] = int(presence.reindex([shown]).fillna(False).iloc[0].sum())
+            label = names.get(shown) or _short_genome_name(shown)
+            species = pd.Series([" ".join(names[m].split()[:2]) for m in members if m in names])
+            if len(members) > 1 and (not counts[leaf] or species.nunique() > 1):
+                # One name would say that every genome of the row is that
+                # strain's species, which a row of several species is not
+                # Ties go to the first alphabetically, so the label is the same every run
+                commonest = species.value_counts().sort_index().idxmax() if len(species) else "Genomes"
+                n_others = len(members) - (species == commonest).sum()
+                labels[leaf] = (
+                    f"{commonest} ({len(members)} genomes)" if not n_others
+                    else f"{commonest} +{n_others} of other species ({len(members)} genomes)",
+                    1,
+                )
+            else:
+                labels[leaf] = (label, len(members))
+            table.append(dict(
+                row=leaf, drawn=shown, n_genomes=len(members), n_bins=counts[leaf],
+                **{bin_id: bool(presence.reindex(members).fillna(False)[bin_id].any()) for bin_id in bins},
+                genomes=";".join(members),
+            ))
+        distinct = _without_accessions({leaf: label for leaf, (label, _) in labels.items()})
+        for leaf, (_, n_members) in labels.items():
+            labels[leaf] = distinct[leaf] if n_members == 1 else f"{distinct[leaf]} +{n_members - 1}"
+        for line in table:
+            line["label"] = labels[line["row"]]
+        return clade, members_of, drawn, counts, labels, table
+
+    def bin_carriage(self, genomes: Iterable[str]) -> pd.DataFrame:
+        """
+        For every bin, how many of ``genomes`` carry it (at least half of its
+        genes), ``inside``; how many other genomes do, ``outside``; and its
+        ``size`` in genes. The GenBank copy of an assembly also present as
+        RefSeq is not counted.
+        """
+        presence = self.bin_presence_wide
+        presence = presence.loc[~presence.index.isin(genbank_duplicates(presence.index))]
+        inside = presence.index.isin(list(genomes))
+        return pd.DataFrame({
+            "inside": presence.loc[inside].sum(),
+            "outside": presence.loc[~inside].sum(),
+            "size": self.bin_size.reindex(presence.columns),
+        })
+
+    def bins_annotated(self, pattern: str) -> List[str]:
+        """The bins holding a gene whose name matches the regular expression ``pattern``, ignoring case, by number."""
+        genes = self.gene_bins.dropna(subset=["bin"])
+        bins = genes.loc[genes["combined_name"].str.contains(pattern, case=False, na=False), "bin"].unique()
+        return sorted(bins, key=lambda bin_id: (int(bin_id.split()[-1]), bin_id))
+
+    def bin_presence_tree(
+        self,
+        tree: Phylogeny,
+        groups: Dict[str, List[str]],
+        group_colors: Dict[str, str] | None = None,
+        genome_names: Dict[str, str] | None = None,
+        highlighted: Iterable[str] = (),
+        odds: pd.DataFrame | None = None,
+        by_cohort: Iterable[str] = (),
+        notes: Iterable[str] = (),
+        counted: Dict[str, List[str]] | None = None,
+        marked: Dict[str, List[str]] | None = None,
+        max_rows: int | None = None,
+        column_in: float = PRESENCE_COLUMN_IN,
+        file_prefix: str | None = None,
+    ) -> plt.Figure:
+        """
+        Which of the genomes of ``tree`` carry each bin of ``groups`` (at
+        least half of its genes), as a grid beside the tree, a block of
+        columns per group, left to right, named by the group. Within a block
+        the bins are ordered by clustering them by the genomes carrying them
+        (Jaccard distance, average linkage). A carried cell is filled in its
+        group's color of ``group_colors``; with ``odds``
+        (``StudySet.species_bin_odds``), a group without one takes the color
+        of its bin's calls across the studies, pooled over cohorts, and each
+        bin's odds ratio per study is drawn in strips beneath (see
+        ``plot_tree_presence``) -- one per cohort for a bin of ``by_cohort``,
+        alone in its group -- with ``notes`` at the foot. Columns are
+        ``column_in`` inches wide. Genomes are named without their accessions
+        unless two would then read the same; the bins of ``highlighted`` are
+        numbered in bold. Beside the names, a column for each of ``counted``
+        (a name and its bins) counts how many of them each genome carries;
+        above the grid, a row for each of ``marked`` (a name and its bins)
+        marks the columns of its bins.
+
+        With ``max_rows``, a tree of more genomes than that is cut and
+        collapsed as :meth:`_tree_rows` describes, each row standing for
+        genomes that carry the same bins of ``groups``, drawn as the first of
+        them by name and labeled with how many more it stands for.
+
+        With a ``file_prefix``, a CSV gives every genome of the grid, in the
+        tree's order: its ``name``, the ``row`` it is drawn in, a column per
+        name of ``counted`` with its count, and a column per bin in the grid's
+        order, 1 where the genome carries the bin.
+        """
+        group_colors = group_colors or {}
+        counted = counted or {}
+        by_cohort = set(by_cohort)
+        every_bin = [bin_id for bins in groups.values() for bin_id in bins]
+        names = genome_names or {}
+        carried = self.bin_presence_wide.reindex(columns=every_bin).fillna(0).astype(bool)
+        if max_rows is not None and tree.n_leaves > max_rows:
+            tree, members, drawn, _, labels, _ = self._tree_rows(every_bin, tree, genome_names, True, max_rows)
+        else:
+            members = {leaf: [leaf] for leaf in tree.leaves_list}
+            drawn = {leaf: leaf for leaf in tree.leaves_list}
+            labels = _without_accessions(
+                {leaf: names.get(leaf) or _short_genome_name(leaf) for leaf in tree.leaves_list}
+            )
+        leaves = tree.leaves_list
+        presence = carried.reindex([drawn[leaf] for leaf in leaves]).fillna(False).set_axis(leaves)
+        key = None
+        if odds is not None:
+            pooled = odds.loc[odds["stratum"] == ALL_COHORTS]
+            called = [bin_id for group, bins in groups.items() if group not in group_colors for bin_id in bins]
+            categories = joint_calls(pooled.loc[pooled.index.isin(called)])
+            calls = categories.map(JOINT_CALL_COLORS).to_dict()
+            key = [(group, color) for group, color in group_colors.items()] + joint_call_key(
+                categories, list(dict.fromkeys(odds["study"])),
+            )
+        blocks = []
+        for group, bins in groups.items():
+            # Sorted by number first, so that the clustering sees one order every run
+            bins = sorted(bins, key=lambda bin_id: (int(bin_id.split()[-1]), bin_id))
+            tree_of_bins = presence_linkage(presence[bins])
+            if tree_of_bins is not None:
+                bins = [bins[i] for i in leaves_list(tree_of_bins)]
+            block = dict(
+                name=group, bins=bins,
+                colors={bin_id: group_colors[group] if group in group_colors else calls[bin_id] for bin_id in bins},
+            )
+            if odds is not None:
+                if by_cohort & set(bins):
+                    (bin_id,) = bins
+                    rows = odds.loc[[bin_id]]
+                    block["odds"] = {
+                        study: table.loc[table["stratum"] != ALL_COHORTS].set_index("stratum")
+                        for study, table in rows.groupby("study", sort=False)
+                    }
+                else:
+                    block["odds"] = {
+                        study: table.reindex(bins) for study, table in pooled.groupby("study", sort=False)
+                    }
+            blocks.append(block)
+        fig = plot_tree_presence(
+            tree, presence, blocks, labels, highlighted=list(highlighted), key=key, notes=list(notes),
+            counted=counted, marked=marked, column_in=column_in,
+        )
+        save_image(fig, file_prefix)
+        if file_prefix is not None:
+            columns = [bin_id for block in blocks for bin_id in block["bins"]]
+            genomes = [genome for leaf in leaves for genome in sorted(members[leaf])]
+            row_of = {genome: labels[leaf] for leaf in leaves for genome in members[leaf]}
+            grid = carried.reindex(index=genomes, columns=columns).fillna(False)
+            table = pd.DataFrame({
+                "genome": genomes,
+                "name": [names.get(genome) or _short_genome_name(genome) for genome in genomes],
+                "row": [row_of[genome] for genome in genomes],
+                **{name: grid[list(bins)].sum(axis=1).to_numpy() for name, bins in counted.items()},
+            })
+            pd.concat([table, grid.astype(int).reset_index(drop=True)], axis=1).to_csv(
+                file_prefix + ".csv", index=False,
+            )
+        return fig
+
+    def marker_bins(
+        self, genomes: Iterable[str], n: int = 5, max_outside: int = 1, exclude: Iterable[str] = (),
+    ) -> List[str]:
+        """
+        The ``n`` bins carried (at least half of their genes) by the most of
+        ``genomes`` -- the genomes of one species, say -- and by at most
+        ``max_outside`` other genomes, those of ``exclude`` aside: the
+        fewest outside first among equals, then the largest, then by name.
+        The GenBank copy of an assembly also present as RefSeq is not counted.
+        """
+        table = self.bin_carriage(genomes)
+        table = table.loc[(table["outside"] <= max_outside) & ~table.index.isin(list(exclude))]
+        table = table.assign(name=table.index).sort_values(
+            ["inside", "outside", "size", "name"], ascending=[False, True, False, True],
+        )
+        return table.index[:n].tolist()
+
+    def _context_rows(
+        self,
+        bin: str,
+        n_genomes: int,
+        flank: int,
+        max_gap: int,
+        min_bin_fraction: float,
+        max_without_bin: float | None,
+        min_flank_fraction: float,
+        remove_gene_id: bool = True,
+        remove_org_tag: bool = True,
+        split_genomes: Iterable[str] = (),
+    ) -> dict:
+        """
+        The rows of a context map, as :meth:`bin_context_map` describes:
+        ``rows``, the carrying genomes' rows then those without the bin;
+        ``without``, those last alone, of ``n_found`` that qualified (all of
+        them when ``max_without_bin`` is None, there being no cap);
+        ``bin_genes`` with their labels, the ``window`` drawn, ``labels`` of
+        every gene, and how many of the bin's ``n_bin_genes`` lie outside the
+        window (``n_elsewhere``). Each row's ``genes`` are in the shared space.
+        A genome of ``split_genomes`` with no contig carrying enough of the
+        bin to be a row of its own gets a row of every contig carrying any of
+        the bin's genes in the window, each placed by those genes, marked
+        ``split`` and listed after the carrying rows.
         """
         aln = self.align_genomes
         n_bin_genes = int(self.bin_size[bin])
@@ -1042,40 +1496,56 @@ class Pangenome(Dataset):
             genes = genes.loc[(genes[["start", "stop"]].max(axis=1) > window[0]) & (genes[["start", "stop"]].min(axis=1) < window[1])]
             row["genes"] = genes.assign(in_bin=genes["bin"] == bin).sort_values("start")
 
+        split_rows = []
+        for genome in sorted(set(split_genomes) - {row["genome"] for row in chosen}):
+            anchored = in_bin.loc[(in_bin["genome"] == genome) & in_bin["sseqid"].isin(bin_coords["gene"])]
+            pieces = []
+            for contig, anchors in anchored.groupby("qseqid", sort=True):
+                anchors = anchors.set_index("sseqid")
+                transform = placed.fit(anchors["qstart"].to_dict(), anchors["qend"].to_dict())
+                on_contig = on_contigs.loc[(genome, contig)].drop_duplicates("sseqid")
+                ends = sorted(transform(x) for x in (1, int(anchors["qlen"].iloc[0])))
+                extent = (max(ends[0], window[0]), min(ends[1], window[1]))
+                if extent[1] <= extent[0]:
+                    continue
+                genes = pd.DataFrame({
+                    "gene": on_contig["sseqid"].values,
+                    "start": on_contig["qstart"].map(transform).values,
+                    "stop": on_contig["qend"].map(transform).values,
+                    "bin": on_contig["bin"].values,
+                })
+                genes = genes.loc[(genes[["start", "stop"]].max(axis=1) > window[0]) & (genes[["start", "stop"]].min(axis=1) < window[1])]
+                pieces.append((contig, extent, genes))
+            if pieces:
+                pieces.sort(key=lambda piece: piece[1])
+                genes = pd.concat([piece[2] for piece in pieces])
+                split_rows.append({
+                    "genome": genome, "contig": ";".join(piece[0] for piece in pieces), "split": True,
+                    "extent": (pieces[0][1][0], max(piece[1][1] for piece in pieces)),
+                    "segments": [piece[1] for piece in pieces],
+                    "genes": genes.assign(in_bin=genes["bin"] == bin).sort_values("start"),
+                })
+
         presence = pd.DataFrame(
             {row["genome"]: {gene: 1 for gene in row["genes"]["gene"]} for row in chosen}
         ).T.fillna(0).sort_index()
         by_genome = {row["genome"]: row for row in chosen}
-        ordered = [by_genome[genome] for genome in order_rows(presence)]
-        # The most that keeps them within max_without_bin of all the rows; the
-        # small allowance stops 10 * (1/3) / (2/3) rounding down to 4
-        n_without = int(len(chosen) * max_without_bin / (1 - max_without_bin) + 1e-9)
-        ordered += self._rows_without_bin(
+        ordered = [by_genome[genome] for genome in order_rows(presence)] + split_rows
+        # The most that keeps them within max_without_bin of all the rows, or
+        # every one found; the small allowance stops 10 * (1/3) / (2/3)
+        # rounding down to 4
+        n_without = (
+            aln["genome"].nunique() if max_without_bin is None
+            else int(len(chosen) * max_without_bin / (1 - max_without_bin) + 1e-9)
+        )
+        without, n_found = self._rows_without_bin(
             bin, chosen, window, (bin_lo, bin_hi), n_without, min_bin_fraction, min_flank_fraction,
         )
-        for row in ordered:
-            row["genome_label"] = (genome_names or {}).get(row["genome"]) or _short_genome_name(row["genome"])
-
-        fig = plot_gene_context(
-            bin_genes,
-            [dict(row, genome=row["genome_label"], color=(genome_colors or {}).get(row["genome"])) for row in ordered],
-            window,
-            width=width,
-            font_size=font_size,
-            note=f"{n_elsewhere} of the bin's {n_bin_genes} genes lie outside this window." if n_elsewhere else None,
-            color_key=color_key,
+        ordered += without
+        return dict(
+            rows=ordered, without=without, n_found=n_found, bin_genes=bin_genes, window=window,
+            labels=labels, n_elsewhere=n_elsewhere, n_bin_genes=n_bin_genes,
         )
-        save_image(fig, file_prefix)
-        if file_prefix is not None:
-            pd.concat([
-                row["genes"].assign(
-                    genome=row["genome"], contig=row["contig"], carries_bin=not row.get("without_bin", False),
-                    rearranged=row.get("rearranged", False),
-                    name=lambda d: d["gene"].map(labels),
-                )
-                for row in ordered
-            ]).to_csv(file_prefix + ".csv", index=False)
-        return fig
 
     def _rows_without_bin(
         self,
@@ -1086,14 +1556,15 @@ class Pangenome(Dataset):
         n_rows: int,
         min_bin_fraction: float,
         min_flank_fraction: float,
-    ) -> List[dict]:
+    ) -> tuple[List[dict], int]:
         """
         Up to ``n_rows`` context-map rows for genomes that have the bin's
         neighborhood but not the bin, placed in the carrying rows' space, as
-        described in :meth:`bin_context_map`.
+        described in :meth:`bin_context_map`, and how many genomes could
+        have been drawn.
         """
         if n_rows < 1:
-            return []
+            return [], 0
         bin_lo, bin_hi = bin_span
         around = pd.concat([row["genes"].loc[~row["genes"]["in_bin"]].assign(genome=row["genome"]) for row in carrying_rows])
         reference = around.groupby("gene").agg(
@@ -1103,7 +1574,7 @@ class Pangenome(Dataset):
         middle = (reference["start"] + reference["stop"]) / 2
         left, right = set(reference.index[middle < bin_lo]), set(reference.index[middle > bin_hi])
         if not left or not right:
-            return []
+            return [], 0
         neighbors = left | right
 
         aln = self.align_genomes
@@ -1119,7 +1590,7 @@ class Pangenome(Dataset):
             for genes in found
         ]]
         if found.empty:
-            return []
+            return [], 0
 
         carried_sets = [set(row["genes"].loc[~row["genes"]["in_bin"], "gene"]) for row in carrying_rows]
         on_contigs = aln.set_index(["genome", "qseqid"]).sort_index()
@@ -1140,7 +1611,7 @@ class Pangenome(Dataset):
                 chosen.append(row); seen.add(row["genome"])
             if len(chosen) == n_rows:
                 break
-        return chosen
+        return chosen, len({row["genome"] for row in placed})
 
     @staticmethod
     def _place_without_bin(

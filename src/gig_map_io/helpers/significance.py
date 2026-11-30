@@ -32,6 +32,9 @@ from .style import FDR_THRESH, MIN_ABS_LOG2_FOLD_CHANGE, MIN_MEAN_RPKM
 #: The three ways a bin can be called, as written in the association tables
 DIRECTIONS = ["<", "=", ">"]
 
+#: The stratum of an estimate pooled over every cohort of a study
+ALL_COHORTS = "All cohorts"
+
 
 def log2_fold_change(association: pd.DataFrame) -> pd.Series:
     """
@@ -84,6 +87,17 @@ def add_significance(association: pd.DataFrame, min_mean_rpkm: float = MIN_MEAN_
         signed_log10_pvalue=direction * -np.log10(pvalue),
         signed_log10_qvalue=direction * -np.log10(qvalue),
     )
+
+
+#: Asterisks for the q-value of a bin called associated, most first
+STARS = ((0.01, "***"), (0.05, "**"), (0.2, "*"))
+
+
+def significance_stars(qvalue: float, call: str) -> str:
+    """Asterisks for a bin's q-value, where it is called associated (``call`` not ``=``)."""
+    if call == "=" or pd.isna(qvalue):
+        return ""
+    return next((stars for threshold, stars in STARS if qvalue < threshold), "")
 
 
 def call_direction(

@@ -11,12 +11,14 @@ copy of the data.
 from __future__ import annotations
 
 import json
+import logging
 from functools import cached_property
 from pathlib import Path
 from typing import Any, Dict, Iterable, List
 
 import numpy as np
 import pandas as pd
+from Bio import SeqIO
 from plotly import graph_objects as go
 
 from .contrast_metagenomes import ContrastMetagenomes
@@ -28,11 +30,22 @@ from .phylogeny_set import PangenomePhylogenySet
 from .sample_group import SampleGroup
 from ..helpers.enrichment import enrich_organisms, plot_enrichment
 from ..helpers.ncbi import genome_names
-from ..helpers.significance import call_direction
+from ..helpers.significance import ALL_COHORTS, call_direction
 from ..helpers.style import FDR_THRESH, organism_order
 
 #: Reads in one SRA spot, by library layout
+logger = logging.getLogger(__name__)
+
 READS_PER_SPOT = {"PAIRED": 2, "SINGLE": 1}
+#: A species is taken to be in a sample where at least half of its core
+#: genome's genes have reads, as a genome carries a bin where it has half of
+#: its genes, and to be carried by a participant where it is in at least half
+#: of their samples
+SPECIES_GENES_DETECTED = 0.5
+SPECIES_PRESENT_SHARE = 0.5
+#: A bin is carried in a sample with its species where its RPKM is at least
+#: this share of the species' core genome's, as in ``bin_contingency``
+BIN_CARRIED_RATIO = 0.25
 
 #: The two sets the significant bins are split into, by the sign of their
 #: effect, labeled "<side> in <cases>"
@@ -227,6 +240,17 @@ class Study:
     @property
     def association(self) -> pd.DataFrame:
         return self.contrasts.association
+
+    def bin_associations(self) -> pd.DataFrame:
+        """
+        Every tested bin: its ``log2_fold_change``, ``qvalue`` and ``call``
+        (``<``, ``=`` or ``>``), indexed by (pangenome, bin).
+        """
+        association = self.association
+        return (
+            association.assign(call=call_direction(association))
+            .set_index(["pangenome", "feature"])[["log2_fold_change", "qvalue", "call"]]
+        )
 
     def significant_bins(
         self,
@@ -423,6 +447,18 @@ class Study:
     def bin_context_map(self, organism: str, bin: str, **kwargs: Any):
         return self.pangenome(organism).bin_context_map(bin, **kwargs)
 
+    def bin_tree_map(self, organism: str, bins: List[str], tree, **kwargs: Any):
+        return self.pangenome(organism).bin_tree_map(bins, tree, **kwargs)
+
+    def bin_presence_tree(self, organism: str, tree, groups, **kwargs: Any):
+        return self.pangenome(organism).bin_presence_tree(tree, groups, **kwargs)
+
+    def bin_tree_shares(self, organism: str, bins: List[str], tree, **kwargs: Any) -> tuple:
+        """``Pangenome.bin_tree_shares``, its columns named by (organism, bin)."""
+        clade, shares, labels = self.pangenome(organism).bin_tree_shares(bins, tree, **kwargs)
+        shares.columns = pd.MultiIndex.from_tuples([(organism, bin_id) for bin_id in shares.columns])
+        return clade, shares, labels
+
     def genome_names(self, cache: str | Path) -> pd.DataFrame:
         """
         A display name for every genome in the study's pangenomes, built from
@@ -432,6 +468,198 @@ class Study:
 
     def bin_presence_heatmap(self, organism: str, bins, **kwargs: Any) -> go.Figure:
         return self.pangenome(organism).bin_presence_heatmap(bins, **kwargs)
+
+    def species_present(
+        self, organism: str, species_core: str, genes_detected: float = SPECIES_GENES_DETECTED,
+    ) -> pd.Series:
+        """
+        Whether a species is present in each sample the contrast modeled:
+        where at least ``genes_detected`` of the genes of its core genome
+        ``species_core`` have reads. A few of a core genome's genes can draw
+        many reads from related organisms where the species is absent, so
+        its RPKM alone cannot say.
+        """
+        contrast = self.contrast(organism)
+        return contrast.prop_genes_detected[species_core].reindex(contrast.rpkm.index, fill_value=0) >= genes_detected
+
+    def species_bin_odds(
+        self,
+        organism: str,
+        species_core: str,
+        bins: Iterable[str],
+        genes_detected: float = SPECIES_GENES_DETECTED,
+        carried_ratio: float = BIN_CARRIED_RATIO,
+    ) -> pd.DataFrame:
+        """
+        Whether a species' association with disease is the whole species' or
+        that of the strains carrying particular bins, with one value per
+        participant so that repeated samples of one person's strains count
+        once. Only the samples the contrast modeled are used: those it left
+        out for too few alignments are neither with nor without the species.
+
+        A species is present in a sample as ``species_present`` says, at
+        ``genes_detected``. A bin is carried
+        in a sample with the species where its RPKM is at least
+        ``carried_ratio`` of the core genome's and at least half of its own
+        genes have reads, so that reads other organisms place on a few of its
+        genes do not count. A participant carries the species, or a bin,
+        where it is present in at least ``SPECIES_PRESENT_SHARE`` of their
+        samples (for a bin, of their samples with the species).
+
+        Rows are a bin and a ``stratum``: ``ALL_COHORTS``, the Mantel-Haenszel
+        odds ratio, cases over controls, stratified by the ``study`` sample
+        group, with ``homogeneity_pvalue`` from the Breslow-Day test of
+        equal odds ratios across cohorts; or one cohort, its own odds ratio.
+        The ``species_core`` rows ask whether cases carry the species less or
+        more often than controls, and, in the ``abundance_*`` columns of its
+        ``ALL_COHORTS`` row, whether the species is less or more abundant in
+        the cases who carry it: the ratio of the geometric mean of each
+        carrier's median core-genome RPKM over their samples with the
+        species, cases over controls, from a regression of its logarithm on
+        case status and cohort. Each other bin's rows ask whether the
+        strains of cases who carry the species carry the bin less or more
+        often than those of controls; ``background_rpkm`` is the bin's median
+        RPKM in the samples with reads on the organism but without the
+        species, the reads it draws from other organisms.
+
+        Each odds ratio has its 95% confidence interval and the Wald p-value
+        from the same variance, so that the interval excludes 1 where
+        p < 0.05; a cohort lacking cases, controls, carriers or non-carriers
+        is left out, and 0.5 is added to every cell of a cohort's table with
+        an empty one. Odds ratios with no cohort left are missing. The bins'
+        q-values are Benjamini-Hochberg across ``bins`` within each stratum;
+        the species' rows' are their p-values. ``n_cases``/``n_controls``
+        count the participants tested, ``carried_cases``/``carried_controls``
+        those carrying. A participant recorded as both case and control is
+        left out, with a warning.
+        """
+        import statsmodels.formula.api as smf
+        from statsmodels.stats.multitest import multipletests
+
+        bins = list(bins)
+        person, rpkm, present, people, bin_carried = self._carriage(
+            organism, species_core, bins, genes_detected, carried_ratio,
+        )
+        with_species = present & person.isin(bin_carried.index)
+        by_carrier = person[with_species]
+        core = np.log10(rpkm.loc[with_species, species_core].groupby(by_carrier).median())
+        without_species = ~present & (rpkm.sum(axis=1) > 0)
+
+        tables = {species_core: people}
+        for bin_id in bins:
+            tables[bin_id] = people.loc[bin_carried.index].assign(carried=bin_carried[bin_id])
+        rows = []
+        for bin_id, table in tables.items():
+            rows.append(dict(
+                bin=bin_id, stratum=ALL_COHORTS, **_stratified_odds(table),
+                background_rpkm=np.nan if bin_id == species_core else rpkm.loc[without_species, bin_id].median(),
+            ))
+            for cohort, stratum in table.groupby("study"):
+                rows.append(dict(bin=bin_id, stratum=cohort, **_stratified_odds(stratum)))
+        result = pd.DataFrame(rows)
+
+        abundance = smf.ols(
+            "core ~ case + C(study)", people.loc[core.index].assign(core=core, case=lambda d: d["case"].astype(int)),
+        ).fit()
+        species_row = (result["bin"] == species_core) & (result["stratum"] == ALL_COHORTS)
+        result.loc[species_row, "abundance_fold_change"] = 10 ** abundance.params["case"]
+        result.loc[species_row, "abundance_ci_low"] = 10 ** abundance.conf_int().at["case", 0]
+        result.loc[species_row, "abundance_ci_high"] = 10 ** abundance.conf_int().at["case", 1]
+        result.loc[species_row, "abundance_pvalue"] = abundance.pvalues["case"]
+
+        result["qvalue"] = result["pvalue"]
+        for _, rows_of_stratum in result.loc[result["bin"].isin(bins)].groupby("stratum"):
+            tested = rows_of_stratum["pvalue"].dropna().index
+            result.loc[tested, "qvalue"] = multipletests(result.loc[tested, "pvalue"], method="fdr_bh")[1]
+        return result.set_index("bin")
+
+    def _carriage(
+        self, organism: str, species_core: str, bins: List[str], genes_detected: float, carried_ratio: float,
+    ) -> tuple:
+        """
+        Carriage of a species and of its ``bins`` by each participant, as
+        ``species_bin_odds`` describes: the participant of each modeled
+        sample, the samples' RPKM, whether each holds the species, one row
+        per participant (``study``, ``case``, ``carried``), and, for each
+        carrier, whether their strains carry each bin.
+        """
+        contrast = self.contrast(organism)
+        metadata = self.sample_metadata(["study", "participant", "disease"])
+        metadata = metadata.loc[metadata.index.isin(contrast.rpkm.index)]
+        case = self.group_order("disease")[0]
+        person = metadata["study"].astype(str) + "/" + metadata["participant"].astype(str)
+        statuses = metadata["disease"].groupby(person).nunique()
+        if (statuses > 1).any():
+            logger.warning(f"Leaving out participants recorded as both case and control: {sorted(statuses.index[statuses > 1])}")
+            keep = person.map(statuses == 1)
+            metadata, person = metadata.loc[keep], person.loc[keep]
+        rpkm = contrast.rpkm.reindex(metadata.index)
+        detected = contrast.prop_genes_detected.reindex(index=metadata.index, columns=bins).fillna(0)
+        present = self.species_present(organism, species_core, genes_detected).reindex(metadata.index)
+        people = pd.DataFrame({
+            "study": metadata["study"].groupby(person).first(),
+            "case": (metadata["disease"] == case).groupby(person).first(),
+            "carried": present.groupby(person).mean() >= SPECIES_PRESENT_SHARE,
+        })
+        with_species = present & person.isin(people.index[people["carried"]])
+        bin_carried = (
+            rpkm.loc[with_species, bins].ge(carried_ratio * rpkm.loc[with_species, species_core], axis=0)
+            & (detected.loc[with_species, bins] >= 0.5)
+        ).groupby(person[with_species]).mean() >= SPECIES_PRESENT_SHARE
+        return person, rpkm, present, people, bin_carried
+
+    def strain_odds(
+        self,
+        organism: str,
+        species_core: str,
+        bins: Iterable[str],
+        genes_detected: float = SPECIES_GENES_DETECTED,
+        carried_ratio: float = BIN_CARRIED_RATIO,
+    ) -> pd.DataFrame:
+        """
+        Whether cases carry a species, or the strains of it carrying each of
+        ``bins``, less or more often than controls, over every participant:
+        where ``species_bin_odds`` compares bins among the species' carriers,
+        this counts a participant as carrying a bin's strains only where they
+        carry the species and its strains carry the bin, so that the strains
+        marked by a bin can be set beside the species as a whole. Carriage is
+        called as ``species_bin_odds`` calls it, at the same cutoffs.
+
+        Rows are a bin (``species_core`` for the species) and a ``stratum``:
+        ``ALL_COHORTS``, the Mantel-Haenszel odds ratio, cases over controls,
+        stratified by the ``study`` sample group, with ``homogeneity_pvalue``
+        from the Breslow-Day test of equal odds ratios across cohorts; or one
+        cohort, its own odds ratio; each with its 95% confidence interval and
+        Wald p-value, and the counts of participants tested and carrying, as
+        in ``species_bin_odds``.
+        """
+        bins = list(bins)
+        _, _, _, people, bin_carried = self._carriage(organism, species_core, bins, genes_detected, carried_ratio)
+        tables = {species_core: people} | {
+            bin_id: people.assign(
+                carried=bin_carried[bin_id].reindex(people.index, fill_value=False).astype(bool),
+            )
+            for bin_id in bins
+        }
+        rows = []
+        for bin_id, table in tables.items():
+            rows.append(dict(bin=bin_id, stratum=ALL_COHORTS, **_stratified_odds(table)))
+            for cohort, stratum in table.groupby("study", sort=True):
+                rows.append(dict(bin=bin_id, stratum=cohort, **_stratified_odds(stratum)))
+        return pd.DataFrame(rows).set_index("bin")
+
+    def write_bin_proteins(self, features: Iterable[tuple], directory: Path) -> None:
+        """
+        Write the protein sequences of each (pangenome, bin) pair in
+        ``features`` to ``<directory>/<pangenome> <bin>.faa``, one record per
+        gene (``Pangenome.bin_proteins``).
+        """
+        by_organism: Dict[str, List[str]] = {}
+        for organism, bin_id in features:
+            by_organism.setdefault(organism, []).append(bin_id)
+        for organism, bins in sorted(by_organism.items()):
+            for bin_id, records in self.pangenome(organism).bin_proteins(bins).items():
+                SeqIO.write(records, Path(directory) / f"{organism} {bin_id}.faa", "fasta")
 
     def bin_carriers(self, features: Iterable[tuple], genome_names: pd.DataFrame) -> pd.DataFrame:
         """
@@ -500,6 +728,30 @@ class Study:
         )
         table[counts] = table[counts].astype("Int64")
         return table[["pangenome", *annotations.columns, *counts]].reset_index(drop=True)
+
+    def bin_carrier_shares(self, features: Iterable[tuple], genome_names: pd.DataFrame) -> pd.DataFrame:
+        """
+        The genomes of ``bin_carriers`` with the share of each bin's genes
+        detected in them, to draw beneath the bins' abundance
+        (``bin_abundance_heatmap(carriers=...)``): one column per
+        (pangenome, bin), indexed by the genome's species ("A. finegoldii",
+        or its organism where NCBI names none) and a label of species, strain
+        and accession. Another organism's genome holds NaN.
+        """
+        features = list(features)
+        table = self.bin_carriers(features, genome_names)
+        sizes = {(organism, bin_id): int(self.pangenome(organism).bin_size[bin_id]) for organism, bin_id in features}
+        shares = pd.DataFrame({
+            feature: table[f"{feature[0]} {feature[1]} ({size} genes)"].astype(float) / size
+            for feature, size in sizes.items()
+        })
+        words = table["species"].str.split()
+        species = (words.str[0].str[0] + ". " + words.str[1]).fillna(table["pangenome"])
+        accession = table["refseq_accession"].fillna(table["genbank_accession"])
+        strain = (" " + table["strain"]).fillna("")
+        label = species + strain + " (" + accession + ")"
+        shares.index = pd.MultiIndex.from_arrays([species, label], names=["species", "genome"])
+        return shares
 
 
     def volcano_plot(self, **kwargs: Any) -> go.Figure:
@@ -643,3 +895,40 @@ class Study:
             list(index), names=["pangenome", "bin"]
         ))
 
+
+def _stratified_odds(people: pd.DataFrame) -> dict:
+    """
+    The Mantel-Haenszel odds of ``carried`` in cases over controls (boolean
+    columns of ``people``), stratified by ``study``, as
+    ``Study.species_bin_odds`` describes, with the Breslow-Day p-value of
+    equal odds ratios where two or more cohorts are left.
+    """
+    from scipy.stats import norm
+    from statsmodels.stats.contingency_tables import StratifiedTable
+
+    tables, counts = [], []
+    for _, stratum in people.groupby("study"):
+        table = (
+            pd.crosstab(stratum["case"], stratum["carried"])
+            .reindex(index=[True, False], columns=[True, False], fill_value=0)
+        )
+        counts.append(table)
+        if (table.sum(axis=0) == 0).any() or (table.sum(axis=1) == 0).any():
+            continue
+        values = table.values.astype(float)
+        tables.append(values + 0.5 if (values == 0).any() else values)
+    total = sum(counts)
+    tallies = dict(
+        n_cases=int(total.loc[True].sum()), n_controls=int(total.loc[False].sum()),
+        carried_cases=int(total.at[True, True]), carried_controls=int(total.at[False, True]),
+    )
+    if not tables:
+        return dict(odds_ratio=np.nan, ci_low=np.nan, ci_high=np.nan, pvalue=np.nan, homogeneity_pvalue=np.nan, **tallies)
+    stratified = StratifiedTable(tables)
+    low, high = stratified.oddsratio_pooled_confint()
+    return dict(
+        odds_ratio=stratified.oddsratio_pooled, ci_low=low, ci_high=high,
+        pvalue=2 * norm.sf(abs(stratified.logodds_pooled / stratified.logodds_pooled_se)),
+        homogeneity_pvalue=stratified.test_equal_odds().pvalue if len(tables) > 1 else np.nan,
+        **tallies,
+    )

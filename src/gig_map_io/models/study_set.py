@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 import plotly.express as px
 from plotly import graph_objects as go
+from plotly.subplots import make_subplots
 
 from ..helpers.clustering import leiden
 from ..helpers.contingency import chi2_contingency_test
@@ -24,6 +25,7 @@ from ..helpers.ordination import tsne
 from ..helpers.permanova import permanova
 from ..helpers.positivity import plot_feature_positivity, plot_positivity_heatmap
 from ..helpers.save_image import save_image
+from ..helpers.significance import ALL_COHORTS
 from ..helpers.style import (
     DENSE_MARKER_OPACITY, FDR_THRESH, LARGE_QUALITATIVE, PRIMARY, TEMPLATE,
     LEFT_TOP_LEGEND, SHORT_LEGEND, THRESHOLD_LINE, TOP_LEGEND, ZERO_LINE, group_colors, legend_above, organism_colors, organism_order,
@@ -53,8 +55,31 @@ COMPOSITION_ROW_PX = 90
 #: One bin's row in the abundance box plots, the gap between rows, and the
 #: shortest row that still fits the axis title beside it
 BOXPLOT_ROW_PX = 100
+#: The most decades a box plot's axis labels every one of
+LABELED_DECADES = 5
 BOXPLOT_ROW_GAP_PX = 40
 MIN_BOXPLOT_PLOT_PX = 170
+
+# The pairwise bin scatter matrix: each panel's side and the gap between
+# panels, in px, and the RPKM at which a bin without reads is drawn
+PAIR_PANEL_PX = 160
+PAIR_GAP_PX = 12
+PAIR_FLOOR_RPKM = 0.03
+
+# The forest plot of strain carriage: pixels per row of a panel, a panel's
+# width and the gap between panels, room beneath the axis for its title, and
+# the color of its points
+STRAIN_ODDS_ROW_PX = 26
+STRAIN_ODDS_PANEL_PX = 190
+STRAIN_ODDS_GAP_PX = 64
+STRAIN_ODDS_AXIS_TITLE_PX = 30
+STRAIN_ODDS_COLOR = "#333333"
+#: Beneath the box plots: the width of a character of an upright cohort name
+#: and the room beyond the longest, and the room for a study's name below the
+#: box around its cohorts, in px
+COHORT_CHAR_PX = 6
+COHORT_NAME_PAD_PX = 12
+STUDY_LABEL_PX = 24
 
 
 class StudySet:
@@ -608,7 +633,10 @@ class StudySet:
         over ``species_core``. The first needs the sample's total reads
         (:attr:`Study.total_reads`) and is missing where they are not
         recorded, and is zero for a sample with no reads assigned to the
-        organism; a ratio whose denominator has no reads is missing.
+        organism; a ratio whose denominator has no reads is missing. The
+        species' share is zero, and its bins' shares missing, in a sample
+        without the species (``Study.species_present``), where the reads on
+        its core genome are those of other organisms.
 
         Returns one row per sample and share, with its cohort, case/control
         group, the share's label in ``Feature`` and its value in
@@ -623,6 +651,8 @@ class StudySet:
             metadata = study.sample_metadata(["cohort", "disease"])
             contrast = study.contrast(organism)
             rpkm = contrast.rpkm.reindex(metadata.index)
+            present = study.species_present(organism, species_core).reindex(metadata.index, fill_value=False)
+            species_share = share(rpkm[species_core], rpkm[study.core_genomes[organism]])
             shares = {
                 # A sample with no reads assigned to the pangenome has no row
                 # in its tables, though it was searched like the rest
@@ -630,10 +660,11 @@ class StudySet:
                     contrast.n_reads_aligned.sum(axis=1).reindex(metadata.index, fill_value=0),
                     study.total_reads.reindex(metadata.index),
                 ),
-                f"{species} ({species_core}), of {organism}": share(
-                    rpkm[species_core], rpkm[study.core_genomes[organism]],
-                ),
-                **{f"{bin_id}, of {species}": share(rpkm[bin_id], rpkm[species_core]) for bin_id in bins},
+                f"{species} ({species_core}), of {organism}": species_share.mask(~present & species_share.notna(), 0),
+                **{
+                    f"{bin_id}, of {species}": share(rpkm[bin_id], rpkm[species_core].where(present))
+                    for bin_id in bins
+                },
             }
             for feature, values in shares.items():
                 rows.append(pd.DataFrame({
@@ -681,14 +712,17 @@ class StudySet:
         Box plots of ``proportions`` (columns Cohort, Group, Proportion and
         Feature) by cohort and case/control status, one row per feature in
         the order they first appear, on a logarithmic axis from ``floor`` to
-        ``top`` shared by every row. The height follows the number of rows
-        unless given.
+        ``top`` shared by every row. The cohorts are named upright beneath,
+        each study's boxed together and named under the box by the first part
+        of its label ("GvHD" for "GvHD - Combined"). The height follows the
+        number of rows unless given.
         """
         n_rows = proportions["Feature"].nunique()
         rows_px = max(MIN_BOXPLOT_PLOT_PX, BOXPLOT_ROW_PX * n_rows + BOXPLOT_ROW_GAP_PX * (n_rows - 1))
-        # The bottom margin is grown by plotly to fit the tilted cohort names;
-        # set larger, it leaves empty space beneath them
-        margin_top, margin_bottom = 60, 10
+        # Room beneath the plot for the upright cohort names, then each
+        # study's name under the box around its own
+        names_px = COHORT_NAME_PAD_PX + int(COHORT_CHAR_PX * max(len(cohort) for cohort in self.cohort_order))
+        margin_top, margin_bottom = 60, names_px + STUDY_LABEL_PX
         fig = px.box(
             data_frame=proportions,
             x="Cohort",
@@ -708,13 +742,19 @@ class StudySet:
         )
         fig.update_traces(marker=dict(size=3, opacity=0.6), line_width=1)
         # Only the decades are worth a tick on a log axis spanning several
-        decades = [10.0 ** i for i in range(round(np.log10(floor)), round(np.log10(top)) + 1)]
-        fig.update_yaxes(tickvals=decades, ticktext=[f"{d:g}" for d in decades])
+        powers = range(round(np.log10(floor)), round(np.log10(top)) + 1)
+        # Over more than LABELED_DECADES, every other decade is labeled,
+        # counting from 1, so that the labels of a short row do not touch
+        step = 2 if len(powers) > LABELED_DECADES else 1
+        fig.update_yaxes(
+            tickvals=[10.0 ** i for i in powers],
+            ticktext=[f"{10.0 ** i:g}" if i % step == 0 else "" for i in powers],
+        )
         if top > 1:
             fig.add_hline(y=1, row="all", col="all", **ZERO_LINE)
         # Tick marks only under the bottom row, the one labeled: elsewhere they
         # reach into the bin name over the row below
-        fig.update_xaxes(tickangle=-40, ticks="")
+        fig.update_xaxes(tickangle=-90, ticks="")
         fig.update_xaxes(ticks="outside", selector=dict(anchor="y"))
         fig.for_each_annotation(
             lambda a: a.update(x=0.02, xanchor="left", text=a.text.split("=", 1)[1])
@@ -725,11 +765,228 @@ class StudySet:
             text=axis_title, x=0, xref="paper", y=0.5, yref="paper",
             xshift=-68, textangle=-90, showarrow=False, font=dict(size=14),
         )
+        # Each study's cohorts boxed beneath the bottom row, in pixels, which
+        # the print redraw keeps, so that the box stays on the names
+        for study in self.studies:
+            positions = [self.cohort_order.index(cohort) for cohort in study.group_order("cohort")]
+            if not positions:
+                continue
+            fig.add_shape(
+                type="rect", xref="x", yref="paper", x0=min(positions) - 0.45, x1=max(positions) + 0.45,
+                ysizemode="pixel", yanchor=0, y0=-2, y1=-names_px, line=dict(color="#111111", width=1),
+            )
+            fig.add_annotation(
+                text=study.label.split(" - ")[0], xref="x", x=(min(positions) + max(positions)) / 2,
+                yref="paper", y=0, yanchor="top", yshift=-names_px - 2, showarrow=False, font=dict(size=13),
+            )
         fig.update_layout(margin=dict(t=margin_top, b=margin_bottom, l=85))
+        fig.update_xaxes(automargin=False)
         legend_above(fig)
         save_image(fig, file_prefix)
         return fig
 
+
+    def species_bin_odds(self, organism: str, species_core: str, bins: List[str], **kwargs: Any) -> pd.DataFrame:
+        """
+        ``Study.species_bin_odds`` for every study, one table indexed by bin,
+        each study's rows named in ``study`` by the first part of its label
+        ("GvHD" for "GvHD - Combined").
+        """
+        return pd.concat([
+            study.species_bin_odds(organism, species_core, bins, **kwargs).assign(study=study.label.split(" - ")[0])
+            for study in self.studies
+        ])
+
+    def strain_odds(self, organism: str, species_core: str, bins: List[str], **kwargs: Any) -> pd.DataFrame:
+        """
+        ``Study.strain_odds`` for every study, one table indexed by bin, each
+        study's rows named in ``study`` by the first part of its label.
+        """
+        return pd.concat([
+            study.strain_odds(organism, species_core, bins, **kwargs).assign(study=study.label.split(" - ")[0])
+            for study in self.studies
+        ])
+
+    def plot_strain_odds(
+        self,
+        odds: pd.DataFrame,
+        labels: Dict[str, str],
+        file_prefix: str | None = None,
+    ) -> go.Figure:
+        """
+        A forest plot of :meth:`strain_odds`: one panel per bin in the order
+        of ``labels``, which names each panel, and in each panel one row per
+        cohort, each study's cohorts in its declared order followed by its
+        pooled odds ratio as a diamond. Odds ratios are drawn with their 95%
+        intervals on a logarithmic axis, with a line at 1. Panels share their
+        rows and their axis, so that a cohort's point can be read across
+        from the species to the strains marked by each bin.
+        """
+        rows: List[tuple] = []
+        for study in self.studies:
+            name = study.label.split(" - ")[0]
+            if rows:
+                rows.append((None, None))
+            rows += [(name, cohort) for cohort in study.group_order("study")] + [(name, ALL_COHORTS)]
+        positions = {row: i for i, row in enumerate(rows) if row[0] is not None}
+        tick_text = [
+            "" if study is None else (f"{study}, pooled" if stratum == ALL_COHORTS else stratum)
+            for study, stratum in rows
+        ]
+        shown = odds.loc[odds.index.isin(list(labels)) & odds["odds_ratio"].notna()]
+        low = 10.0 ** np.floor(np.log10(shown["ci_low"].min()))
+        high = 10.0 ** np.ceil(np.log10(shown["ci_high"].max()))
+
+        fig = make_subplots(
+            rows=1, cols=len(labels), shared_yaxes=True, horizontal_spacing=STRAIN_ODDS_GAP_PX / (
+                STRAIN_ODDS_PANEL_PX * len(labels) + STRAIN_ODDS_GAP_PX * (len(labels) - 1)
+            ),
+            subplot_titles=list(labels.values()),
+        )
+        for col, bin_id in enumerate(labels, start=1):
+            for pooled, (name, symbol, size) in enumerate([("Cohort", "circle", 8), ("Cohorts pooled", "diamond", 11)]):
+                table = shown.loc[[bin_id]] if bin_id in shown.index else shown.iloc[:0]
+                table = table.loc[(table["stratum"] == ALL_COHORTS) == bool(pooled)]
+                fig.add_trace(go.Scatter(
+                    x=table["odds_ratio"],
+                    y=[positions[(study, stratum)] for study, stratum in zip(table["study"], table["stratum"])],
+                    error_x=dict(
+                        type="data", symmetric=False, array=table["ci_high"] - table["odds_ratio"],
+                        arrayminus=table["odds_ratio"] - table["ci_low"], color=STRAIN_ODDS_COLOR, thickness=1.5, width=0,
+                    ),
+                    mode="markers", marker=dict(symbol=symbol, size=size, color=STRAIN_ODDS_COLOR),
+                    name=name, legendgroup=name, showlegend=col == 1,
+                ), row=1, col=col)
+            fig.add_vline(x=1, row=1, col=col, **ZERO_LINE)
+        decades = range(round(np.log10(low)), round(np.log10(high)) + 1)
+        fig.update_xaxes(
+            type="log", range=[np.log10(low), np.log10(high)], showgrid=False,
+            tickvals=[10.0 ** i for i in decades], ticktext=[f"{10.0 ** i:g}" for i in decades],
+        )
+        fig.update_yaxes(
+            range=[len(rows) - 0.5, -0.5], tickvals=list(range(len(rows))), ticktext=tick_text,
+            showgrid=False, zeroline=False, ticks="",
+        )
+        fig.add_annotation(
+            text="Odds ratio, cases over controls", x=0.5, xref="paper", y=0, yref="paper",
+            yshift=-STRAIN_ODDS_AXIS_TITLE_PX, yanchor="top", showarrow=False, font=dict(size=14),
+        )
+        margin = dict(t=70, b=STRAIN_ODDS_AXIS_TITLE_PX + 30, l=110, r=20)
+        fig.update_layout(
+            template=TEMPLATE,
+            width=margin["l"] + margin["r"] + STRAIN_ODDS_PANEL_PX * len(labels) + STRAIN_ODDS_GAP_PX * (len(labels) - 1),
+            height=margin["t"] + margin["b"] + STRAIN_ODDS_ROW_PX * len(rows),
+            margin=margin,
+            legend=TOP_LEGEND,
+        )
+        legend_above(fig)
+        save_image(fig, file_prefix)
+        return fig
+
+    def plot_bin_pairs(
+        self,
+        organism: str,
+        bins: List[str],
+        labels: Dict[str, str] | None = None,
+        species_core: str | None = None,
+        floor: float = PAIR_FLOOR_RPKM,
+        panel_px: int = PAIR_PANEL_PX,
+        file_prefix: str | None = None,
+    ) -> go.Figure:
+        """
+        Every pair of ``bins`` of ``organism`` plotted against each other, as
+        the lower triangle of a scatter matrix: one point per sample, its RPKM
+        of the column's bin across and of the row's down, colored by
+        case/control status.
+        The first bin heads the first column, so that putting a core genome
+        first plots every other bin against it. Every panel shares one
+        logarithmic scale and a line where the two are equal; a bin at that
+        line is carried by every genome the other is, at the same depth. A
+        bin with no reads in a sample is drawn at ``floor``, labeled 0, and a
+        sample with neither bin of a panel is left out of it. With
+        ``species_core``, only the samples with that species
+        (``Study.species_present``) are drawn. ``labels`` names bins on the
+        axes.
+
+        The Spearman correlation of each pair in each study, over its samples
+        with either bin, is written to ``<file_prefix>.csv``.
+        """
+        labels = {bin_id: labels.get(bin_id, bin_id) for bin_id in bins} if labels else {b: b for b in bins}
+        studies = [study.label.split(" - ")[0] for study in self.studies]
+        colors = group_colors(self.disease_order)
+        def samples(study: Study) -> pd.Index:
+            metadata = study.sample_metadata(["disease"])
+            if species_core is None:
+                return metadata.index
+            present = study.species_present(organism, species_core)
+            return metadata.index.intersection(present.index[present])
+
+        rpkm = pd.concat([
+            study.contrast(organism).rpkm.reindex(index)[bins]
+            .assign(Study=name, Group=study.sample_metadata(["disease"]).loc[index, "disease"])
+            .dropna(subset=bins, how="all")
+            for study, name in zip(self.studies, studies)
+            for index in [samples(study)]
+        ])
+        top = 10.0 ** np.ceil(np.log10(rpkm[bins].max().max()))
+        n = len(bins) - 1
+        fig = make_subplots(
+            rows=n, cols=n, shared_xaxes=True, shared_yaxes=True,
+            horizontal_spacing=PAIR_GAP_PX / (n * panel_px), vertical_spacing=PAIR_GAP_PX / (n * panel_px),
+        )
+        statistics = []
+        for row, y_bin in enumerate(bins[1:], start=1):
+            for col, x_bin in enumerate(bins[:row], start=1):
+                shown = rpkm.loc[(rpkm[[x_bin, y_bin]] > 0).any(axis=1)]
+                for name in studies:
+                    pair = shown.loc[shown["Study"] == name]
+                    statistics.append(dict(
+                        x=x_bin, y=y_bin, study=name, n_samples=len(pair),
+                        spearman_rho=pair[x_bin].corr(pair[y_bin], method="spearman"),
+                    ))
+                # The larger group first, so that the smaller is drawn over it
+                for group in sorted(colors, key=lambda group: -(shown["Group"] == group).sum()):
+                    pair = shown.loc[shown["Group"] == group]
+                    fig.add_trace(go.Scatter(
+                        x=pair[x_bin].clip(lower=floor), y=pair[y_bin].clip(lower=floor),
+                        mode="markers", name=group, legendgroup=group, showlegend=row == 1,
+                        legendrank=self.disease_order.index(group),
+                        marker=dict(color=colors[group], size=3, opacity=DENSE_MARKER_OPACITY),
+                        hovertext=pair.index, hoverinfo="text+x+y",
+                    ), row=row, col=col)
+                fig.add_trace(go.Scatter(
+                    x=[floor, top], y=[floor, top], mode="lines", showlegend=False, hoverinfo="skip",
+                    line=dict(color=ZERO_LINE["line_color"], width=1, dash="dot"),
+                ), row=row, col=col)
+        # Decades from 1, beside 0: one below it crowds the 0 at print size,
+        # and the top decade, beside the next panel's 0, reads as one number
+        decades = [10.0 ** i for i in range(0, round(np.log10(top)))]
+        axis = dict(
+            type="log", range=[np.log10(floor) - 0.15, np.log10(top)], tickangle=0,
+            tickvals=[floor, *decades], ticktext=["0", *[f"{d:g}" for d in decades]],
+        )
+        fig.update_xaxes(**axis)
+        fig.update_yaxes(**axis)
+        for i in range(n):
+            fig.update_xaxes(title_text=labels[bins[i]], row=n, col=i + 1)
+            fig.update_yaxes(title_text=labels[bins[i + 1]], row=i + 1, col=1)
+        # The upper triangle has no panels; its empty axes are hidden
+        for row in range(1, n + 1):
+            for col in range(row + 1, n + 1):
+                fig.update_xaxes(visible=False, row=row, col=col)
+                fig.update_yaxes(visible=False, row=row, col=col)
+        margin = dict(t=50, b=60, l=75, r=10)
+        fig.update_layout(
+            template=TEMPLATE,
+            width=margin["l"] + margin["r"] + n * panel_px + (n - 1) * PAIR_GAP_PX,
+            height=margin["t"] + margin["b"] + n * panel_px + (n - 1) * PAIR_GAP_PX,
+            margin=margin,
+            legend=dict(TOP_LEGEND, itemsizing="constant"),
+        )
+        save_image(fig, file_prefix)
+        if file_prefix is not None:
+            pd.DataFrame(statistics).to_csv(file_prefix + ".csv", index=False)
+        return fig
 
     def plot_feature_positivity(
         self,

@@ -5,7 +5,7 @@ ContrastMetagenomesSet: one case/control comparison across every organism.
 from functools import cached_property
 import logging
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Iterable
 
 from plotly import graph_objects as go
 from plotly.subplots import make_subplots
@@ -21,9 +21,10 @@ from gig_map_io.helpers.observed_expected import (
     expected_counts, plot_observed_expected, plot_observed_expected_heatmap,
 )
 from gig_map_io.helpers.sidebar import add_category_sidebar
-from gig_map_io.helpers.significance import DIRECTIONS, add_significance, call_direction
+from gig_map_io.helpers.phylogeny import Phylogeny
+from gig_map_io.helpers.significance import DIRECTIONS, add_significance, call_direction, significance_stars
 from gig_map_io.helpers.style import (
-    DENSE_MARKER_OPACITY, FDR_THRESH, MIN_ABS_LOG2_FOLD_CHANGE, QUALITATIVE, SIMPLE_TEMPLATE, TEMPLATE,
+    DENSE_MARKER_OPACITY, FDR_THRESH, LEFT_TOP_LEGEND, MIN_ABS_LOG2_FOLD_CHANGE, QUALITATIVE, SIMPLE_TEMPLATE, SPECIES_PALETTE, TEMPLATE,
     THRESHOLD_LINE, TOP_LEGEND, ZERO_LINE, group_colors, organism_colors, organism_order,
 )
 from .contrast_metagenomes import (
@@ -200,12 +201,22 @@ class ContrastMetagenomesSet(DatasetDict):
         annotation_width_fraction: float = 0.1,
         file_prefix: str | None = None,
         correlation_prefix: str | None = None,
+        carriers: pd.DataFrame | None = None,
+        carriers_prefix: str | None = None,
+        carriers_scale: bool = True,
+        bin_order: str = "cluster",
+        boxed_bins: Iterable[tuple] = (),
+        carrier_tree: Phylogeny | None = None,
+        carrier_labels: Dict[str, str] | None = None,
+        associations: Dict[str, pd.DataFrame] | None = None,
+        associations_prefix: str | None = None,
     ) -> go.Figure:
         """
         The abundance of a set of bins across samples, log10(RPKM + 1), with
         the Spearman correlation between every pair of bins beneath it and,
-        optionally, a column of sample annotations beside it. Samples and
-        bins are each ordered by hierarchical clustering. The correlation
+        optionally, a column of sample annotations beside it. Samples, and
+        unless ``bin_order`` says otherwise the bins, are each ordered by
+        hierarchical clustering. The correlation
         cells are square, and the height follows the number of bins unless
         given.
 
@@ -231,12 +242,59 @@ class ContrastMetagenomesSet(DatasetDict):
             that the two drawn one above the other line up bin for bin, and
             each can be a panel of its own. ``height`` is then the abundance
             figure's alone.
+        carriers : pd.DataFrame, optional
+            The share of each bin's genes in each reference genome, as
+            ``Study.bin_carrier_shares`` gives it. Drawn under
+            ``carriers_prefix`` as a third figure of the same width and
+            columns, to go beneath the correlation: one row per genome,
+            grouped by species, each named beside its block in the left
+            margin, which all three figures widen to keep the bins in line;
+            the bins are then named beneath it rather than beneath the
+            correlation. Needs ``correlation_prefix``.
+        carriers_scale : bool
+            Draw the carriers' color bar; without it, where every share is
+            near none or all, the figure is that much shorter.
+        bin_order : str
+            "cluster" to order the bins by clustering, as the samples are;
+            "name" by organism, then bin number; "given" as ``features``
+            lists them.
+        boxed_bins : iterable of (pangenome, bin)
+            Bins whose names beneath the carriers are boxed, a box around
+            each run of neighboring ones, to point to a figure that takes
+            them further.
+        carrier_tree : Phylogeny, optional
+            Order the carriers' rows by this tree instead of by species, as
+            ``Study.bin_tree_shares`` gives the tree, the rows (``carriers``)
+            and their names (``carrier_labels``): the tree and the names are
+            drawn in the left margin, which all the figures widen to keep the
+            bins in line, and the annotation column counts the bins each row
+            carries (at least half of a bin's genes).
+        associations : dict, optional
+            Per study (its label, in the order to draw them), each bin's
+            ``log2_fold_change``, ``qvalue`` and ``call``, indexed by
+            (pangenome, bin), as ``Study.bin_associations`` gives them: drawn
+            under ``associations_prefix`` as a figure of the same width and
+            columns, to go above the abundance, a bar per study for every
+            bin, cut off at ±``MAX_ASSOCIATION_LOG2`` with a triangle beyond,
+            and asterisks where a bin is called associated.
         """
+        if carriers is not None and (correlation_prefix is None or carriers_prefix is None):
+            raise ValueError("carriers is drawn as a figure of its own: give correlation_prefix and carriers_prefix")
         rpkm = pd.DataFrame({
             f"{pangenome} / {feature}": self.contrast_metagenomes[pangenome].rpkm[feature]
             for pangenome, feature in features
         })
-        rpkm = rpkm.iloc[linkage_order(rpkm.fillna(0).values), linkage_order(rpkm.fillna(0).values.T)]
+        if bin_order == "cluster":
+            columns = linkage_order(rpkm.fillna(0).values.T)
+        elif bin_order == "name":
+            # "Alistipes / Bin 100" by organism, then by the bin's number
+            names = [(pangenome, int(feature.split()[-1])) for pangenome, feature in features]
+            columns = sorted(range(len(names)), key=names.__getitem__)
+        elif bin_order == "given":
+            columns = list(range(len(features)))
+        else:
+            raise ValueError(f"bin_order is 'cluster', 'name' or 'given', not {bin_order!r}")
+        rpkm = rpkm.iloc[linkage_order(rpkm.fillna(0).values), columns]
         sorted_samples = rpkm.index.tolist()
         sorted_features = rpkm.columns.tolist()
         corr_sorted = rpkm.corr(method="spearman").loc[sorted_features, sorted_features]
@@ -257,7 +315,18 @@ class ContrastMetagenomesSet(DatasetDict):
         # that its cells come out square
         rpkm_col = 2 if annotations is not None else 1
         longest = max(len(name) for name in sorted_features)
-        margin = dict(l=70, r=110, t=50, b=45 + int(LABEL_CHAR_PX * longest))
+        # Drawn as separate figures, the color bars lie beneath their plots,
+        # leaving the width to the bins; drawn as one, beside them
+        separate = correlation_prefix is not None
+        margin = dict(l=70, r=SEPARATE_RIGHT_PX if separate else 110, t=50, b=45 + int(LABEL_CHAR_PX * longest))
+        if carrier_tree is not None:
+            # The tree and the rows' names fill a left margin all the figures
+            # share, so that the bins stay in line; the figures widen with it
+            left_px = TREE_MARGIN_PX + SPECIES_LABEL_PAD_PX + int(
+                LABEL_CHAR_PX * max(len(name) for name in (carrier_labels or {}).values())
+            )
+            width += max(0, left_px - margin["l"])
+            margin["l"] = max(margin["l"], left_px)
         bins_px = (width - margin["l"] - margin["r"]) * (1.0 - annotation_width_fraction if annotations is not None else 1.0)
         column_widths = [annotation_width_fraction, 1.0 - annotation_width_fraction] if annotations is not None else None
         abundance = go.Heatmap(
@@ -326,6 +395,71 @@ class ContrastMetagenomesSet(DatasetDict):
             height = height or int(margin["t"] + HEATMAP_GAP_PX + ABUNDANCE_PANEL_PX)
             margin = dict(margin, b=HEATMAP_GAP_PX)
 
+        carriers_fig = None
+        names_fig = correlation_fig
+        if carriers is not None:
+            carriers_margin = dict(correlation_margin, t=margin["t"])
+            if carrier_tree is not None:
+                # Set above the samples, the tree's rows leave the bins named
+                # beneath the correlation, at the foot of the stack
+                carriers_fig = self._carrier_tree_figure(
+                    carriers, carrier_tree, carrier_labels or {}, sorted_features, rpkm_col, column_widths, width,
+                    dict(carriers_margin, b=HEATMAP_GAP_PX),
+                )
+                carriers_fig.update_xaxes(showticklabels=False, ticks="", row=1, col=rpkm_col)
+            else:
+                # The bins are named beneath the carriers instead
+                correlation_fig.update_layout(
+                    margin=dict(correlation_margin, b=HEATMAP_GAP_PX), height=int(2 * HEATMAP_GAP_PX + bins_px),
+                )
+                correlation_fig.update_xaxes(showticklabels=False, ticks="", row=1, col=rpkm_col)
+                carriers_fig = self._carriers_figure(
+                    carriers, sorted_features, rpkm_col, column_widths, width, carriers_margin,
+                )
+                names_fig = carriers_fig
+            if not carriers_scale:
+                carriers_fig.update_traces(showscale=False, selector=dict(type="heatmap"))
+        boxed = {f"{pangenome} / {feature}" for pangenome, feature in boxed_bins}
+        boxed_at = [i for i, name in enumerate(sorted_features) if name in boxed]
+        # Pixel heights below the axis, which the print redraw keeps, so the
+        # box stays on the names however the plot is scaled
+        names_px = BOX_PAD_PX + int(LABEL_CHAR_PX * max((len(sorted_features[i]) for i in boxed_at), default=0))
+        runs = np.split(np.array(boxed_at), np.where(np.diff(boxed_at) > 1)[0] + 1) if boxed_at else []
+        # Every bin named, upright, which plotly would thin out or tilt in a narrow cell
+        names_fig.update_xaxes(tickmode="array", tickvals=sorted_features, tickangle=90, row=1, col=rpkm_col)
+        names_axis = names_fig.get_subplot(1, rpkm_col).xaxis.plotly_name.replace("axis", "")
+        for run in runs:
+            names_fig.add_shape(
+                type="rect", xref=names_axis, yref="paper",
+                x0=run[0] - 0.5, x1=run[-1] + 0.5, ysizemode="pixel", yanchor=0, y0=-2, y1=-names_px,
+                line=dict(color="#111111", width=1),
+            )
+
+        if separate:
+            # Each color bar across the foot of its plot, clear of the bins'
+            # names where the figure carries them, the figure deepened to hold
+            # it; placed in pixels, which the print redraw keeps
+            for figure in (fig, correlation_fig, carriers_fig):
+                if figure is None:
+                    continue
+                scaled = [trace for trace in figure.select_traces(selector=dict(type="heatmap")) if trace.showscale is not False]
+                if not scaled:
+                    continue
+                below = (names_fig.layout.margin.b or 0) if figure is names_fig else COLORBAR_PAD_PX
+                for trace in scaled:
+                    title = trace.colorbar.title.text
+                    trace.colorbar = dict(
+                        orientation="h", x=0, xanchor="left", y=0, yanchor="top", ypad=below,
+                        lenmode="pixels", len=COLORBAR_LEN_PX, thickness=COLORBAR_THICKNESS_PX,
+                        title=dict(text=title, side="top"),
+                    )
+                figure.update_layout(
+                    margin=dict(b=(figure.layout.margin.b or 0) + COLORBAR_BAND_PX),
+                    height=(figure.layout.height or height or 0) + COLORBAR_BAND_PX if figure is not fig else None,
+                )
+            height = (height or 0) + COLORBAR_BAND_PX
+            margin = dict(margin, b=margin["b"] + COLORBAR_BAND_PX)
+
         if annotations is not None:
             for col_idx, col in enumerate(annotations.columns):
                 present = annotations[col].dropna().unique().tolist()
@@ -336,6 +470,10 @@ class ContrastMetagenomesSet(DatasetDict):
                     categories = sorted(present, key=str)
                     colors = dict(zip(categories, QUALITATIVE))
                 add_category_sidebar(fig, annotations[col], categories, colors, row=1, col=1, x=col_idx, legend_group=col)
+                # The column is headed with its name already, and a legend
+                # repeating it is too wide for the plot in a narrow cell, where
+                # plotly wraps it
+                fig.update_traces(legendgrouptitle_text=None, selector=dict(legendgroup=col))
             # Integer positions with named ticks, so that the columns sit
             # flush with no categorical padding
             fig.update_xaxes(
@@ -358,9 +496,8 @@ class ContrastMetagenomesSet(DatasetDict):
             height=height,
             template=TEMPLATE,
             showlegend=annotations is not None,
-            # One row, the annotation column's name leading its entries
-            # rather than stacked above them; hung from the top of the canvas,
-            # since a fraction of a short plot puts it on the column's name
+            # One row, hung from the top of the canvas, since a fraction of a
+            # short plot puts it on the column's name
             legend=dict(TOP_LEGEND, traceorder="normal", yref="container", y=1.0, yanchor="top"),
             margin=margin,
         )
@@ -373,6 +510,206 @@ class ContrastMetagenomesSet(DatasetDict):
         save_image(fig, file_prefix)
         if correlation_prefix is not None:
             save_image(correlation_fig, correlation_prefix)
+        if carriers_fig is not None:
+            save_image(carriers_fig, carriers_prefix)
+        if associations:
+            save_image(
+                self._associations_figure(
+                    associations, sorted_features, rpkm_col, column_widths, width,
+                    dict(margin, t=ASSOCIATION_TOP_PX, b=HEATMAP_GAP_PX),
+                ),
+                associations_prefix,
+            )
+        return fig
+
+    @staticmethod
+    def _carrier_tree_figure(
+        carriers: pd.DataFrame, tree: Phylogeny, labels: Dict[str, str], features: list, bins_col: int,
+        column_widths, width: int, margin: dict,
+    ) -> go.Figure:
+        """
+        The share of each bin's genes in each row of ``tree``, the tree and
+        the rows' names in the left margin, as described under
+        ``bin_abundance_heatmap``. Drawn in pixels from the plot's left edge,
+        which the print redraw keeps, the tree stays where the margin is.
+        """
+        shares = carriers.set_axis([f"{pangenome} / {feature}" for pangenome, feature in carriers.columns], axis=1)[features]
+        leaves = tree.leaves_list
+        shares = shares.reindex(leaves)
+        ys = [tree.coords[leaf]["y"] for leaf in leaves]
+        carried = (shares >= 0.5).sum(axis=1)
+
+        fig = make_subplots(
+            rows=1, cols=bins_col, shared_yaxes=True, column_widths=column_widths, horizontal_spacing=0.02,
+        )
+        fig.add_trace(
+            go.Heatmap(
+                z=shares.values, x=features, y=ys,
+                text=np.repeat(np.array([labels.get(leaf, leaf) for leaf in leaves])[:, None], len(features), axis=1),
+                colorscale=[[0.0, CARRIER_ABSENT_COLOR], [1.0, CARRIER_PRESENT_COLOR]], zmin=0, zmax=1,
+                colorbar=dict(
+                    title=dict(text="Share of bin's genes", side="right"), yanchor="top", y=1.0, x=1.02,
+                    thickness=14, len=1.0, tickformat=".0%",
+                ),
+                hovertemplate="%{text}<br>%{x}: %{z:.0%} of its genes<extra></extra>",
+            ),
+            row=1, col=bins_col,
+        )
+        if bins_col == 2:
+            fig.add_trace(
+                go.Heatmap(
+                    z=carried.values[:, None], x=[0], y=ys, text=carried.values[:, None], texttemplate="%{text}",
+                    colorscale="Purples", zmin=-0.5, zmax=len(features), showscale=False,
+                    hovertemplate="%{text} bins<extra></extra>",
+                ),
+                row=1, col=1,
+            )
+            fig.update_xaxes(
+                tickmode="array", tickvals=[0], ticktext=["Bins"], tickangle=0, side="top", ticks="",
+                range=[-0.5, 0.5], showticklabels=True, row=1, col=1,
+            )
+        # The tree and names, in pixels left of the plot: depth runs from the
+        # margin's left edge to the names
+        depth = max(c["x"] for c in tree.coords.values()) or 1.0
+
+        def to_px(x):
+            return -margin["l"] + TREE_PAD_PX + x / depth * (TREE_MARGIN_PX - 2 * TREE_PAD_PX)
+
+        line = dict(color="#222222", width=1)
+        for parent, children in tree.children.items():
+            for child in children:
+                p, c = tree.coords[parent], tree.coords[child]
+                fig.add_shape(type="line", xref="paper", xsizemode="pixel", xanchor=0, yref="y",
+                              x0=to_px(p["x"]), x1=to_px(p["x"]), y0=p["y"], y1=c["y"], line=line)
+                fig.add_shape(type="line", xref="paper", xsizemode="pixel", xanchor=0, yref="y",
+                              x0=to_px(p["x"]), x1=to_px(c["x"]), y0=c["y"], y1=c["y"], line=line)
+        for leaf, y in zip(leaves, ys):
+            if leaf in tree.collapsed:
+                fig.add_annotation(x=0, xref="paper", y=y, yref="y", text="\u25c0", showarrow=False,
+                                   xanchor="left", xshift=to_px(tree.coords[leaf]["x"]), font=dict(size=9))
+            fig.add_annotation(x=0, xref="paper", y=y, yref="y", text=labels.get(leaf, leaf), showarrow=False,
+                               xanchor="right", xshift=-SPECIES_LABEL_PAD_PX / 2)
+        fig.update_layout(
+            width=width, height=int(margin["t"] + margin["b"] + CARRIER_TREE_ROW_PX * len(leaves)),
+            template=TEMPLATE, showlegend=False, margin=margin,
+        )
+        fig.update_xaxes(showgrid=False)
+        fig.update_xaxes(tickmode="array", tickvals=features, tickangle=90, row=1, col=bins_col)
+        fig.update_yaxes(showgrid=False, showticklabels=False, ticks="", range=[tree.span - 0.5, -0.5])
+        return fig
+
+    @staticmethod
+    def _associations_figure(
+        associations: Dict[str, pd.DataFrame], features: list, bins_col: int, column_widths, width: int, margin: dict,
+    ) -> go.Figure:
+        """Each bin's log2 fold change per study, as described under ``bin_abundance_heatmap``."""
+        keys = [tuple(name.split(" / ", 1)) for name in features]
+        fig = make_subplots(
+            rows=1, cols=bins_col, column_widths=column_widths, horizontal_spacing=0.02,
+            specs=[[None, {}]] if bins_col == 2 else [[{}]],
+        )
+        for i, (study, table) in enumerate(associations.items()):
+            rows = table.reindex(keys)
+            raw = rows["log2_fold_change"].to_numpy(dtype=float)
+            tested = rows["qvalue"].notna().to_numpy()
+            value = np.where(tested, np.clip(raw, -MAX_ASSOCIATION_LOG2, MAX_ASSOCIATION_LOG2), np.nan)
+            stars = [significance_stars(q, call) if t else "n.t." for q, call, t in zip(rows["qvalue"], rows["call"], tested)]
+            color = ASSOCIATION_COLORS[i % len(ASSOCIATION_COLORS)]
+            fig.add_trace(go.Bar(
+                x=features, y=value, name=study, offsetgroup=str(i), marker_color=color,
+                text=stars, textposition="outside", cliponaxis=False,
+                hovertemplate=f"{study}<br>%{{x}}: %{{customdata:.2f}}<extra></extra>", customdata=raw,
+            ), row=1, col=bins_col)
+            clipped = np.isfinite(value) & (value != raw)
+            fig.add_trace(go.Scatter(
+                x=[f for f, c in zip(features, clipped) if c], y=value[clipped], mode="markers",
+                marker=dict(symbol=["triangle-down" if v < 0 else "triangle-up" for v in value[clipped]], color=color, size=7),
+                offsetgroup=str(i), showlegend=False, hoverinfo="skip",
+            ), row=1, col=bins_col)
+        fig.update_layout(
+            width=width, height=int(margin["t"] + margin["b"] + ASSOCIATION_PANEL_PX), template=TEMPLATE,
+            barmode="group", bargap=0.35, margin=margin, scattermode="group",
+            legend=dict(TOP_LEGEND, yref="container", y=1.0, yanchor="top"),
+        )
+        fig.update_xaxes(showticklabels=False, ticks="", showgrid=False, row=1, col=bins_col)
+        reach = MAX_ASSOCIATION_LOG2 + ASSOCIATION_PAD
+        fig.update_yaxes(
+            title_text="log<sub>2</sub>(cases / controls)", range=[-reach, reach], zeroline=True,
+            zerolinecolor="#777777", zerolinewidth=1, row=1, col=bins_col,
+        )
+        return fig
+
+    @staticmethod
+    def _carriers_figure(
+        carriers: pd.DataFrame, features: list, bins_col: int, column_widths, width: int, margin: dict,
+    ) -> go.Figure:
+        """
+        The share of each bin's genes in each genome, columns in the order
+        ``features`` (named "pangenome / bin") gives them, as described under
+        ``bin_abundance_heatmap``. ``bins_col`` and ``column_widths`` lay it
+        out as the abundance figure is, so that the bins line up.
+        """
+        shares = carriers.set_axis([f"{pangenome} / {feature}" for pangenome, feature in carriers.columns], axis=1)[features]
+        species = organism_order(shares.index.get_level_values("species"))
+        # Species in the order organisms take, and within one, the genomes
+        # carrying the same bins together
+        shares = pd.concat([
+            block.iloc[linkage_order(block.fillna(0).values)]
+            for block in (shares.xs(name, level="species", drop_level=False) for name in species)
+        ])
+        genomes = shares.index.get_level_values("genome")
+        # Rows by position, one per genome
+        row_species = pd.Series(shares.index.get_level_values("species"), index=np.arange(len(shares)))
+
+        fig = make_subplots(
+            rows=1, cols=bins_col, shared_yaxes=True, column_widths=column_widths, horizontal_spacing=0.02,
+        )
+        fig.add_trace(
+            go.Heatmap(
+                z=shares.values,
+                x=features,
+                y=row_species.index,
+                text=np.repeat(genomes.values[:, None], len(features), axis=1),
+                colorscale=[[0.0, CARRIER_ABSENT_COLOR], [1.0, CARRIER_PRESENT_COLOR]],
+                zmin=0,
+                zmax=1,
+                colorbar=dict(
+                    title=dict(text="Share of bin's genes", side="right"), yanchor="top", y=1.0, x=1.02,
+                    thickness=14, len=1.0, tickformat=".0%",
+                ),
+                hovertemplate="%{text}<br>%{x}: %{z:.0%} of its genes<extra></extra>",
+            ),
+            row=1, col=bins_col,
+        )
+        if bins_col == 2:
+            add_category_sidebar(
+                fig, row_species, species, dict(zip(species, SPECIES_PALETTE)),
+                row=1, col=1, x=0, legend_group="Species",
+            )
+            # Named in a legend above rather than beside their blocks, which
+            # would take a margin every figure in line with this one shares;
+            # the column's heading names it, so the legend needs no title
+            fig.update_traces(legendgrouptitle_text=None, selector=dict(legendgroup="Species"))
+            fig.update_xaxes(
+                tickmode="array", tickvals=[0], ticktext=["Species"], tickangle=0, side="top", ticks="",
+                range=[-0.5, 0.5], showticklabels=True, row=1, col=1,
+            )
+        margin = dict(margin, t=SPECIES_LEGEND_TOP_PX)
+        fig.update_layout(
+            width=width,
+            height=int(margin["t"] + margin["b"] + CARRIER_ROW_PX * len(row_species)),
+            template=TEMPLATE,
+            showlegend=bins_col == 2,
+            # From the left edge, which gives the entries the whole width to
+            # wrap in
+            legend=dict(LEFT_TOP_LEGEND, traceorder="normal", yref="container", y=1.0, yanchor="top"),
+            margin=margin,
+        )
+        fig.update_xaxes(showgrid=False)
+        # Every bin named, which plotly would thin out in a narrow cell
+        fig.update_xaxes(tickmode="array", tickvals=features, tickangle=90, row=1, col=bins_col)
+        # The first species at the top
+        fig.update_yaxes(showgrid=False, showticklabels=False, ticks="", range=[len(row_species) - 0.5, -0.5])
         return fig
 
     def compare_association(
@@ -647,7 +984,9 @@ class ContrastMetagenomesSet(DatasetDict):
             cols=2,
             horizontal_spacing=0.10,
             vertical_spacing=0.10,
-            subplot_titles=(comparator_label, "Called in both", None, self_label),
+            # The volcanoes are named by their fold-change axes; a title over
+            # this set's would sit on the scatter's tick labels in a narrow cell
+            subplot_titles=(None, "Called in both", None, None),
         )
         volcano = dict(fdr_thresh=sig_thresh, max_abs_log2_fold_change=max_abs_log2_fold_change, show_low_abundance=show_low_abundance)
         # The legend is drawn from this set's volcano, which shows every
@@ -685,9 +1024,12 @@ class ContrastMetagenomesSet(DatasetDict):
             height=height,
             template=TEMPLATE,
             # Rows as compact as the single volcano's, which make_subplots does
-            # not carry over, so that every organism fits the empty quadrant
+            # not carry over, so that every organism fits the empty quadrant;
+            # set into the left margin, which the axis title above leaves
+            # empty there, so that in a narrow cell the longest name stays
+            # clear of this set's y-axis title
             legend=dict(
-                title_text="Organism", x=0.0, y=0.42, xanchor="left", yanchor="top",
+                title_text="Organism", x=JOINT_LEGEND_X, y=0.42, xanchor="left", yanchor="top",
                 tracegroupgap=0, itemsizing="constant",
             ),
             margin=dict(t=50),
@@ -695,9 +1037,9 @@ class ContrastMetagenomesSet(DatasetDict):
         # The scatter shares the comparator volcano's vertical axis, so only
         # the volcano names it
         fig.update_xaxes(title_text=f"-log10({sig_label})", row=1, col=1)
-        fig.update_yaxes(title_text=f"log<sub>2</sub>(cases / controls), {comparator_label}", row=1, col=1)
+        fig.update_yaxes(title_text=f"log<sub>2</sub>(cases / controls)<br>{comparator_label}", row=1, col=1)
         fig.update_yaxes(title_text=None, row=1, col=2)
-        fig.update_xaxes(title_text=f"log<sub>2</sub>(cases / controls), {self_label}", row=2, col=2)
+        fig.update_xaxes(title_text=f"log<sub>2</sub>(cases / controls)<br>{self_label}", row=2, col=2)
         fig.update_yaxes(title_text=f"-log10({sig_label})", row=2, col=2)
         save_image(fig, file_prefix)
         return fig
@@ -707,6 +1049,43 @@ class ContrastMetagenomesSet(DatasetDict):
 #: panel, in px, and the width of one character of a bin label at 13 px
 ABUNDANCE_PANEL_PX = 300
 HEATMAP_GAP_PX = 30
+#: Left edge of the joint volcano's legend, as a share of the plot's width
+JOINT_LEGEND_X = -0.12
+#: Height of one genome's row in the carriers figure beneath the correlation
+CARRIER_ROW_PX = 8
+#: Room beside the longest species name in the carriers figure's left margin
+SPECIES_LABEL_PAD_PX = 15
+#: Figures drawn separately: the right margin, with no color bar beside the
+#: plot; and each color bar beneath its plot -- its length, its thickness, the room it and its labels take, and its gap below a plot
+#: whose axis is not labeled, in px
+SEPARATE_RIGHT_PX = 20
+#: The carriers' top margin, which holds the species legend (two rows in a
+#: narrow figure) above the column's heading
+SPECIES_LEGEND_TOP_PX = 80
+COLORBAR_LEN_PX = 150
+COLORBAR_THICKNESS_PX = 10
+COLORBAR_BAND_PX = 75
+COLORBAR_PAD_PX = 6
+#: The carriers ordered by a tree: the tree's share of the left margin, its
+#: padding at each side, and a row's height, in px
+TREE_MARGIN_PX = 140
+TREE_PAD_PX = 6
+CARRIER_TREE_ROW_PX = 14
+#: The association bars: the plot's height, the room above it for the
+#: legend, in px; where the bars are cut off, and the room beyond, in log2
+#: units; and each study's color (gray, since a bar's direction, not its
+#: color, says higher or lower in cases)
+ASSOCIATION_PANEL_PX = 90
+ASSOCIATION_TOP_PX = 40
+MAX_ASSOCIATION_LOG2 = 3.0
+ASSOCIATION_PAD = 1.2
+ASSOCIATION_COLORS = ["#4d4d4d", "#a6a6a6"]
+
+#: Room beneath the axis for the ticks above a boxed bin's name, and beyond it
+BOX_PAD_PX = 12
+#: A genome without any of the bin's genes, and one with all of them
+CARRIER_ABSENT_COLOR = "#eeeeee"
+CARRIER_PRESENT_COLOR = "#08306b"
 #: Room an axis title takes beneath its tick labels
 AXIS_TITLE_PX = 25
 LABEL_CHAR_PX = 6
@@ -739,3 +1118,4 @@ _SIG_CATEGORY_ORDER = [
     ("=", ">", "One study only"),
     ("=", "=", "Neither"),
 ]
+

@@ -59,6 +59,9 @@ ASSOCIATION_HOVER = ["mean_abund", "log2_fold_change", "Estimate", "pvalue", "qv
 #: cannot show zero
 MIN_PLOTTED_RPKM = 0.01
 
+#: How far above the M-A plot its legend sits, in px, clear of the label of
+#: the abundance filter's line
+MA_LEGEND_OFFSET_PX = 45
 #: The legend entry for the bins drawn at an axis limit
 BEYOND_AXIS = "Beyond the axis"
 
@@ -259,6 +262,15 @@ class ContrastMetagenomes(Dataset):
         return pd.read_csv(self.directory / "bin_abundance" / "rpkm.csv.gz", index_col=0)
 
     @cached_property
+    def prop_genes_detected(self) -> pd.DataFrame:
+        """
+        The share of each bin's genes with any read assigned, from
+        bin_summary.csv.gz: specimens by bins, zero where a bin had no reads.
+        """
+        summary = pd.read_csv(self.directory / "bin_summary.csv.gz")
+        return summary.pivot(index="specimen", columns="bin", values="prop_genes_detected").fillna(0)
+
+    @cached_property
     def n_reads_aligned(self) -> pd.DataFrame:
         """Reads assigned to each bin, from bin_abundance/n_reads_aligned.csv.gz: specimens by bins."""
         return pd.read_csv(self.directory / "bin_abundance" / "n_reads_aligned.csv.gz", index_col=0)
@@ -354,31 +366,55 @@ class ContrastMetagenomes(Dataset):
         )
         fig.update_traces(marker_line_width=0, marker_sizemin=MIN_MARKER_PX)
         y = "neg_log10_pvalue" if show_low_abundance else "neg_log10_qvalue"
-        offsets = label_bins if isinstance(label_bins, dict) else dict.fromkeys(label_bins, LABEL_OFFSET_PX)
-        for bin, (label_x, label_y) in offsets.items():
-            point = self.association.loc[self.association["feature"] == bin]
-            if point.empty:
-                raise ValueError(f"{bin} is not among the bins this contrast tested")
-            if point["low_abundance"].iloc[0] and not show_low_abundance:
+        for bin in (label_bins if isinstance(label_bins, dict) else dict.fromkeys(label_bins)):
+            if self._association_row(bin)["low_abundance"] and not show_low_abundance:
                 raise ValueError(f"{bin} is below the abundance filter, so this version of the plot does not show it")
-            fig.add_annotation(
-                x=float(point["log2_fold_change"].clip(-max_abs_log2_fold_change, max_abs_log2_fold_change).iloc[0]),
-                y=float(point[y].iloc[0]),
-                text=bin, showarrow=True, arrowhead=2, arrowsize=1, arrowwidth=1.2,
-                arrowcolor="#333333", ax=label_x, ay=label_y, font=dict(size=13),
-            )
+        self._point_out(
+            fig, label_bins,
+            lambda point: (np.clip(point["log2_fold_change"], -max_abs_log2_fold_change, max_abs_log2_fold_change), point[y]),
+        )
         save_image(fig, file_prefix)
         return fig
+
+    def _association_row(self, bin: str) -> pd.Series:
+        """The association result for ``bin``, which must have been tested."""
+        point = self.association.loc[self.association["feature"] == bin]
+        if point.empty:
+            raise ValueError(f"{bin} is not among the bins this contrast tested")
+        return point.iloc[0]
+
+    def _point_out(self, fig: go.Figure, label_bins: tuple | dict, place) -> None:
+        """
+        Point out each bin of ``label_bins`` with an arrow and its name, at
+        the (x, y) ``place`` gives its association result: its label up and
+        to the right unless ``label_bins`` maps the bin to its own (x, y)
+        offset in pixels.
+        """
+        offsets = label_bins if isinstance(label_bins, dict) else dict.fromkeys(label_bins, LABEL_OFFSET_PX)
+        for bin, (label_x, label_y) in offsets.items():
+            x, y = place(self._association_row(bin))
+            fig.add_annotation(
+                x=float(x), y=float(y), text=bin, showarrow=True, arrowhead=2, arrowsize=1, arrowwidth=1.2,
+                arrowcolor="#333333", ax=label_x, ay=label_y, font=dict(size=13),
+            )
 
     def ma_plot(
         self,
         max_abs_log2_fold_change: float = 4.0,
         fold_change_label: str = LOG2_FOLD_CHANGE_LABEL,
+        label_bins: tuple | dict = (),
+        legend_inside: bool = False,
         width: int = 560,
         height: int = 450,
         file_prefix: str | None = None,
     ) -> go.Figure:
-        """M-A plot from the association results (see ``ma_figure``)."""
+        """
+        M-A plot from the association results (see ``ma_figure``), the bins
+        of ``label_bins`` pointed out as ``volcano_plot`` does. The legend
+        goes above the plot, or with ``legend_inside`` in its upper right
+        corner, where few bins fall, so that its top margin is no taller than
+        a volcano's set beside it and the two plots line up.
+        """
         fig = ma_figure(
             self.association, max_abs_log2_fold_change, fold_change_label,
             hover_data=ASSOCIATION_HOVER,
@@ -390,6 +426,21 @@ class ContrastMetagenomes(Dataset):
             **SIZE_BY_ABUNDANCE,
         )
         fig.update_traces(marker_line_width=0, marker_sizemin=MIN_MARKER_PX)
+        # Two entries go above the plot, as every short legend does, so that
+        # the plot takes the figure's width and matches a volcano beside it;
+        # clear of the abundance filter's label at the plot's top edge
+        if legend_inside:
+            fig.update_layout(legend=dict(x=0.99, y=0.99, xanchor="right", yanchor="top", bgcolor="rgba(255,255,255,0.8)"))
+        else:
+            legend_above(fig, offset_px=MA_LEGEND_OFFSET_PX)
+        # An annotation on the log axis is placed in log10 units
+        self._point_out(
+            fig, label_bins,
+            lambda point: (
+                np.log10(max(point["mean_abund"], MIN_PLOTTED_RPKM)),
+                np.clip(point["log2_fold_change"], -max_abs_log2_fold_change, max_abs_log2_fold_change),
+            ),
+        )
         save_image(fig, file_prefix)
         return fig
 

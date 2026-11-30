@@ -159,6 +159,21 @@ studies.pangenome_clusters("Alistipes")             # Leiden community types
 studies.classify_by_organism()                      # XGBoost + SHAP per organism
 ```
 
+### A species or its strains
+
+Whether cases carry a species less often, or only the strains of it that carry
+some bins, is counted by participant from each sample's share of genes
+detected (`Study.species_present`: at least half of the core genome's genes
+with reads), not from RPKM, which a core genome draws from relatives where
+the species is absent. Odds ratios are Mantel–Haenszel, stratified by cohort,
+with a Breslow–Day test of whether the cohorts agree.
+
+```python
+studies.species_bin_odds("Alistipes", "Bin 7", ["Bin 150", "Bin 199"])  # among the species' carriers
+odds = studies.strain_odds("Alistipes", "Bin 7", ["Bin 199", "Bin 45"])  # over every participant, by cohort
+studies.plot_strain_odds(odds, {"Bin 7": "A. finegoldii", "Bin 199": "Strains with Bin 199", "Bin 45": "Strains with Bin 45"}, file_prefix="out/forest")
+```
+
 ### Running an analysis as a script
 
 `AnalysisScript` gives a script the same command line whether it runs from a
