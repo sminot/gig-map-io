@@ -87,6 +87,14 @@ supplied when the study is loaded (`datasets="datasets"` by default). The same
 definition therefore resolves against a checkout, a download somewhere else, or
 a workflow task with the data staged beside it.
 
+A definition may also list `taxonomic_profiles`: MetaPhlAn tables of its
+samples, one row per clade named by its lineage and one column of percentages
+per sample, named as the contrasts name it. The contrasts' RPKM is relative
+to the reads aligned to each pangenome, not to the sample, so a share of the
+whole community comes from these instead: `study.clade_share("g__Alistipes")`
+is that genus's share of each sample's classified species, the unclassified
+share MetaPhlAn reports being left out.
+
 ```python
 from gig_map_io import Study
 

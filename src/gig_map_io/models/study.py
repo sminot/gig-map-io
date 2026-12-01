@@ -33,10 +33,8 @@ from ..helpers.ncbi import genome_names
 from ..helpers.significance import ALL_COHORTS, call_direction
 from ..helpers.style import FDR_THRESH, organism_order
 
-#: Reads in one SRA spot, by library layout
 logger = logging.getLogger(__name__)
 
-READS_PER_SPOT = {"PAIRED": 2, "SINGLE": 1}
 #: A species is taken to be in a sample where at least half of its core
 #: genome's genes have reads, as a genome carries a bin where it has half of
 #: its genes, and to be carried by a participant where it is in at least half
@@ -76,6 +74,12 @@ class Study:
     sample_groups:
         Named recodings of the contrast metadata into labeled categoricals
         (see :class:`~gig_map_io.models.sample_group.SampleGroup`).
+    taxonomic_profiles:
+        MetaPhlAn tables of the study's samples, named relative to the
+        dataset collection like the outputs above, each with one row per
+        clade named by its lineage and one column of percentages per sample,
+        named as the contrasts name it. A study with several cohorts lists
+        one per cohort that has one.
     """
 
     def __init__(
@@ -87,6 +91,7 @@ class Study:
         pangenomes: Dict[str, str] | None = None,
         phylogenies: Dict[str, str] | None = None,
         sample_groups: Dict[str, SampleGroup] | None = None,
+        taxonomic_profiles: List[str] | None = None,
         datasets: str | Path = "datasets",
     ) -> None:
         self.name = name
@@ -96,6 +101,7 @@ class Study:
         self.pangenome_dirs = dict(pangenomes or {})
         self.phylogeny_dirs = dict(phylogenies or {})
         self.sample_groups = dict(sample_groups or {})
+        self.taxonomic_profile_paths = list(taxonomic_profiles or [])
         self.datasets = Path(datasets)
 
         if self.contrast_dirs and self.parameter is None:
@@ -125,6 +131,7 @@ class Study:
                 key: SampleGroup.from_dict(val)
                 for key, val in spec.get("sample_groups", {}).items()
             },
+            taxonomic_profiles=spec.get("taxonomic_profiles"),
             datasets=datasets,
         )
 
@@ -151,6 +158,8 @@ class Study:
             spec["sample_groups"] = {
                 key: val.to_dict() for key, val in self.sample_groups.items()
             }
+        if self.taxonomic_profile_paths:
+            spec["taxonomic_profiles"] = self.taxonomic_profile_paths
         return spec
 
     def __repr__(self) -> str:
@@ -219,22 +228,45 @@ class Study:
         return list(self.sample_groups[group].order)
 
     @cached_property
-    def total_reads(self) -> pd.Series:
+    def taxonomic_profile(self) -> pd.DataFrame:
         """
-        Each sample's sequenced reads, where its metadata records them, and
-        NaN where it does not. curatedMetagenomicData's ``number_reads``
-        counts every read; SRA's ``read_count`` counts a pair once, so it is
-        doubled for a paired library, and left out where the layout is not
-        recorded.
+        The species rows of the study's MetaPhlAn tables, one column per
+        sample, each column a share of the sample's classified species that
+        sums to 1. MetaPhlAn reports the reads it cannot assign as an
+        ``UNCLASSIFIED`` (or ``UNKNOWN``) row, a share that differs between
+        its versions and with host contamination, so those are left out and
+        the rest scaled to the whole. A sample with no classified species is
+        left out. Empty where the study names no tables.
         """
-        metadata = self.contrasts.metadata
-        reads = pd.Series(np.nan, index=metadata.index)
-        if "number_reads" in metadata:
-            reads = pd.to_numeric(metadata["number_reads"], errors="coerce")
-        if "read_count" in metadata:
-            per_spot = metadata["library_layout"].map(READS_PER_SPOT)
-            reads = reads.fillna(pd.to_numeric(metadata["read_count"], errors="coerce") * per_spot)
-        return reads
+        tables = [
+            pd.read_csv(self.datasets / path, sep="\t", comment="#", index_col="clade_name")
+            for path in self.taxonomic_profile_paths
+        ]
+        if not tables:
+            return pd.DataFrame()
+        # Every rank above a species row repeats its sum, and the strain
+        # rows below it split it, so the species rows alone hold each read once
+        profile = pd.concat(
+            [table[table.index.str.split("|").str[-1].str.startswith("s__")] for table in tables],
+            axis=1,
+        ).fillna(0)
+        if profile.columns.duplicated().any():
+            raise ValueError(f"Study {self.name!r}: a sample appears in two taxonomic profiles")
+        classified = profile.sum()
+        return profile.loc[:, classified > 0] / classified[classified > 0]
+
+    def clade_share(self, clade: str) -> pd.Series:
+        """
+        The share of each sample's classified species that belong to
+        ``clade``, a MetaPhlAn clade name such as ``g__Alistipes``, from
+        :attr:`taxonomic_profile`; NaN for a sample without a profile.
+        """
+        profile = self.taxonomic_profile
+        samples = self.contrasts.metadata.index
+        if profile.empty:
+            return pd.Series(np.nan, index=samples)
+        in_clade = profile.index.to_series().str.split("|").apply(lambda lineage: clade in lineage)
+        return profile[in_clade.values].sum().reindex(samples)
 
 
     @property

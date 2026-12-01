@@ -621,19 +621,20 @@ class StudySet:
     def nested_shares(
         self,
         organism: str,
+        organism_clade: str,
         species: str,
         species_core: str,
         bins: Iterable[str],
     ) -> pd.DataFrame:
         """
-        Three nested shares of each sample: of all its reads, the share
-        assigned to ``organism``'s pangenome; of the organism, the share that
-        is ``species``, its core genome ``species_core`` over the organism's;
+        Three nested shares of each sample: of its classified species, the
+        share in ``organism_clade``, the MetaPhlAn clade that ``organism``'s
+        pangenome stands for (:meth:`Study.clade_share`), missing where the
+        sample has no taxonomic profile; of the organism, the share that is
+        ``species``, its core genome ``species_core`` over the organism's;
         and of the species, the share carrying each of ``bins``, each bin
-        over ``species_core``. The first needs the sample's total reads
-        (:attr:`Study.total_reads`) and is missing where they are not
-        recorded, and is zero for a sample with no reads assigned to the
-        organism; a ratio whose denominator has no reads is missing. The
+        over ``species_core``. A ratio whose denominator has no reads is
+        missing. The
         species' share is zero, and its bins' shares missing, in a sample
         without the species (``Study.species_present``), where the reads on
         its core genome are those of other organisms.
@@ -654,12 +655,7 @@ class StudySet:
             present = study.species_present(organism, species_core).reindex(metadata.index, fill_value=False)
             species_share = share(rpkm[species_core], rpkm[study.core_genomes[organism]])
             shares = {
-                # A sample with no reads assigned to the pangenome has no row
-                # in its tables, though it was searched like the rest
-                f"{organism}, of all reads": share(
-                    contrast.n_reads_aligned.sum(axis=1).reindex(metadata.index, fill_value=0),
-                    study.total_reads.reindex(metadata.index),
-                ),
+                f"{organism}, of the community": study.clade_share(organism_clade).reindex(metadata.index),
                 f"{species} ({species_core}), of {organism}": species_share.mask(~present & species_share.notna(), 0),
                 **{
                     f"{bin_id}, of {species}": share(rpkm[bin_id], rpkm[species_core].where(present))
